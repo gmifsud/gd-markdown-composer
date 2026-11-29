@@ -43,6 +43,13 @@ test("normalizeRecent cleans stored values", () => {
   expect(normalizeRecent(many(60)).length).toBe(50);
 });
 
+test("normalizeRecent drops entries that aren't tab addresses, before capping", () => {
+  const isTab = (u: string) => /^db:\d+$/.test(u) || /^file:./.test(u);
+  expect(normalizeRecent(["db:x", "file:/a.md", "junk", "db:3"], isTab)).toEqual(["file:/a.md", "db:3"]);
+  const junkFirst = [...Array.from({ length: 50 }, (_, i) => `junk${i}`), "db:1"];
+  expect(normalizeRecent(junkFirst, isTab)).toEqual(["db:1"]);
+});
+
 test("fileUrisAt finds a path's file entries however it was written", () => {
   const list = ["file:C:\\Notes\\a.md", "db:1", "file:C:\\Notes\\b.md"];
   expect(fileUrisAt(list, "c:/notes/a.md", true)).toEqual(["file:C:\\Notes\\a.md"]);

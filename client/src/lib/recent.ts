@@ -28,9 +28,12 @@ export function fileUrisAt(list: string[], path: string, caseInsensitive: boolea
   return list.filter(u => u.startsWith("file:") && samePath(u.slice(5), path, caseInsensitive));
 }
 
-/** A value read from storage, as a clean list (anything malformed is dropped). */
-export function normalizeRecent(value: unknown): string[] {
+/**
+ * A value read from storage, as a clean list: anything that isn't a string,
+ * or that `isValid` rejects (not a tab address), is dropped before capping.
+ */
+export function normalizeRecent(value: unknown, isValid: (uri: string) => boolean = () => true): string[] {
   if (!Array.isArray(value)) return [];
-  const strings = value.filter((u): u is string => typeof u === "string");
+  const strings = value.filter((u): u is string => typeof u === "string" && isValid(u));
   return strings.filter((u, i) => strings.indexOf(u) === i).slice(0, RECENT_LIMIT);
 }

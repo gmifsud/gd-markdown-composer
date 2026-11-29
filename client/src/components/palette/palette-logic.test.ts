@@ -1,5 +1,7 @@
 import { test, expect } from "bun:test";
-import { buildQuickOpenItems, clampLine, paletteKeyFor, parsePaletteQuery, type KeyLike } from "./palette-logic";
+import {
+  buildQuickOpenItems, clampLine, paletteKeyFor, parsePaletteQuery, rankItem, swallowedInPalette, type KeyLike,
+} from "./palette-logic";
 
 test("prefix parsing", () => {
   expect(parsePaletteQuery(">  save")).toEqual({ mode: "commands", text: "save", line: null });
@@ -59,4 +61,30 @@ test("labels and details", () => {
   expect(items.map(i => [i.label, i.detail])).toEqual([
     ["Notes", "Document"], ["Untitled", "Document"], ["Untitled", "Document"], ["b.md", "/a"],
   ]);
+});
+
+test("rows are matched on their keywords, never on the identity value", () => {
+  // The value is just an id; "db" must not match every document.
+  expect(rankItem("db:12", "db", ["Notes"])).toBe(0);
+  expect(rankItem("db:12", "not", ["Notes"])).toBeGreaterThan(0);
+  // A file's name outranks a match in its folder path.
+  const byName = rankItem("file:/a/src-notes.md", "src", ["src-notes.md", "/a"]);
+  const byFolder = rankItem("file:/src/readme.md", "src", ["readme.md", "/src"]);
+  expect(byName).toBeGreaterThan(byFolder);
+  expect(byFolder).toBeGreaterThan(0);
+  // Rows without keywords fall back to their value; an empty query keeps everything.
+  expect(rankItem("go-to-line", "line", undefined)).toBeGreaterThan(0);
+  expect(rankItem("db:12", "", ["Notes"])).toBe(1);
+});
+
+test("keys swallowed inside the palette", () => {
+  expect(swallowedInPalette(key("f", { ctrlKey: true }))).toBe(true);
+  expect(swallowedInPalette(key("F", { ctrlKey: true, shiftKey: true }))).toBe(true);
+  expect(swallowedInPalette(key("h", { metaKey: true }))).toBe(true);
+  expect(swallowedInPalette(key("F3"))).toBe(true);
+  expect(swallowedInPalette(key("F3", { shiftKey: true }))).toBe(true);
+  // Typing, Ctrl+S (save) and the palette's own keys pass through.
+  expect(swallowedInPalette(key("f"))).toBe(false);
+  expect(swallowedInPalette(key("s", { ctrlKey: true }))).toBe(false);
+  expect(swallowedInPalette(key("p", { ctrlKey: true }))).toBe(false);
 });

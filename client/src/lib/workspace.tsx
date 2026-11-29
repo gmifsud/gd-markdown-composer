@@ -4,6 +4,7 @@ import {
 import { useLocation, useRoute, useSearch } from "wouter";
 import { isInside } from "@/lib/fs-api";
 import { normalizeRecent, pruneRecent, pushRecent, retargetRecent } from "@/lib/recent";
+import { createDebouncedSave } from "@/lib/debounced-save";
 
 /**
  * Workspace state: open folders, open tabs, pins, explorer expansion and
@@ -26,6 +27,12 @@ export function parseUri(uri: string): TabRef | null {
   }
   if (uri.startsWith("file:")) return { kind: "file", path: uri.slice(5) };
   return null;
+}
+
+/** A usable tab address: a positive document id, or a file with a path. */
+function isTabUri(uri: string) {
+  const ref = parseUri(uri);
+  return !!ref && (ref.kind === "db" ? ref.id > 0 : ref.path !== "");
 }
 
 export function hrefFor(uri: string): string {
@@ -96,6 +103,7 @@ export const SIDEBAR_MAX_WIDTH = 640;
 export const SIDEBAR_DEFAULT_WIDTH = 260;
 
 const STORAGE_KEY = "mdc.workspace.v1";
+const PERSIST_DELAY_MS = 400;
 
 const initialState: WorkspaceState = {
   folders: [],
@@ -121,7 +129,7 @@ function loadState(): WorkspaceState {
       return {
         ...initialState,
         ...parsed,
-        recent: normalizeRecent(parsed.recent),
+        recent: normalizeRecent(parsed.recent, isTabUri),
         sidebar: { ...initialState.sidebar, ...parsed.sidebar },
         explorer: { ...initialState.explorer, ...parsed.explorer },
       };
@@ -388,13 +396,28 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   current.current.activeUri = activeUri;
   current.current.navigate = setLocation;
 
-  useEffect(() => {
+  // Saved after a short quiet period rather than on every change (each tab
+  // switch updates `recent`), and at once when the page is hidden or closed.
+  const persist = useMemo(() => createDebouncedSave(() => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(current.current.state));
     } catch {
       // Storage unavailable: the workspace still works for this session.
     }
-  }, [state]);
+  }, PERSIST_DELAY_MS), []);
+  useEffect(() => persist.schedule(), [state, persist]);
+  useEffect(() => {
+    const flushIfHidden = () => { if (document.visibilityState === "hidden") persist.flush(); };
+    window.addEventListener("pagehide", persist.flush);
+    window.addEventListener("beforeunload", persist.flush);
+    document.addEventListener("visibilitychange", flushIfHidden);
+    return () => {
+      window.removeEventListener("pagehide", persist.flush);
+      window.removeEventListener("beforeunload", persist.flush);
+      document.removeEventListener("visibilitychange", flushIfHidden);
+      persist.flush();
+    };
+  }, [persist]);
 
   // Whatever the URL shows is an open tab (links, back/forward, explorer clicks).
   useEffect(() => {

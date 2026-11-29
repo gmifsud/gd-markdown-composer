@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, type ReactNode } from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
-import { Command as Cmdk, defaultFilter, useCommandState } from "cmdk";
+import { Command as Cmdk, useCommandState } from "cmdk";
 import { File, Library } from "lucide-react";
 import { useDocuments } from "@/hooks/use-documents";
 import { useFsStatus } from "@/lib/fs-api";
@@ -10,7 +10,9 @@ import {
   IS_MAC, commandRegistry, formatKeys, useCommandRegistryVersion, useRegisterCommands, type Command,
 } from "@/lib/commands";
 import { useWorkspace, useWorkspaceActions } from "@/lib/workspace";
-import { buildQuickOpenItems, clampLine, paletteKeyFor, parsePaletteQuery, type QuickOpenItem } from "./palette-logic";
+import {
+  buildQuickOpenItems, clampLine, paletteKeyFor, parsePaletteQuery, rankItem, swallowedInPalette, type QuickOpenItem,
+} from "./palette-logic";
 import { closePalette, openPalette, setPaletteInput, takeReturnFocus, usePaletteState } from "./palette-store";
 import { currentFolderFiles, useFolderFileSearch } from "./use-folder-file-search";
 
@@ -75,6 +77,13 @@ export function CommandPalette() {
             pending.current = null;
             if (action) setTimeout(action, 0);
           }}
+          // Find / replace / search-in-folders keys would open panels behind the dialog.
+          onKeyDown={(e) => {
+            if (swallowedInPalette(e.nativeEvent)) {
+              e.preventDefault();
+              e.stopPropagation();
+            }
+          }}
           data-testid="command-palette"
         >
           <DialogPrimitive.Title className="sr-only">Command palette</DialogPrimitive.Title>
@@ -127,8 +136,9 @@ function PaletteBody({ input, onChoose }: { input: string; onChoose(action: () =
       // cmdk's vim bindings claim Ctrl+P (previous item), which must switch modes instead.
       vimBindings={false}
       shouldFilter={query.mode !== "line"}
-      // cmdk sees the raw input; rank against the text after the prefix.
-      filter={(value, _search, keywords) => (query.text ? defaultFilter(value, query.text, keywords) : 1)}
+      // cmdk sees the raw input; rank against the text after the prefix,
+      // on each row's keywords (its value is only an id).
+      filter={(value, _search, keywords) => rankItem(value, query.text, keywords)}
     >
       <div className="border-b border-gray-200">
         <Cmdk.Input
@@ -188,7 +198,8 @@ function FileItems({ text, onChoose }: { text: string; onChoose(action: () => vo
               <Cmdk.Item
                 key={item.uri}
                 value={item.uri}
-                keywords={[item.label]}
+                // Name first, so it outranks a match in the folder path.
+                keywords={item.uri.startsWith("db:") ? [item.label] : [item.label, item.detail]}
                 forceMount={forceMount}
                 onSelect={() => onChoose(() => open(item.uri))}
                 className={itemClass}
@@ -238,8 +249,8 @@ function CommandItems({ onChoose }: { onChoose(action: () => void): void }) {
           {commands.map(command => (
             <Cmdk.Item
               key={command.id}
-              // Ranked on "Category: Title", as VS Code does; ids never take part in matching.
-              value={`${category}: ${command.title}`}
+              value={command.id}
+              keywords={[command.title, category]}
               onSelect={() => onChoose(() => command.run({ activeUri }))}
               className={itemClass}
             >
@@ -280,8 +291,8 @@ function HeadingItems({ onChoose }: { onChoose(action: () => void): void }) {
       {headings.map(h => (
         <Cmdk.Item
           key={`${h.line}`}
-          // cmdk ranks on the value too, so it is the heading text (the line keeps repeats unique).
-          value={`${h.text} #${h.line}`}
+          value={`heading:${h.line}`}
+          keywords={[h.text]}
           onSelect={() => onChoose(() => requestReveal(active.uri, { line: h.line, heading: { text: h.text, occurrence: h.occurrence } }))}
           className={itemClass}
           style={{ paddingLeft: 8 + (h.level - minLevel) * 14 }}

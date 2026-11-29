@@ -1,3 +1,4 @@
+import { defaultFilter } from "cmdk";
 import { baseName, dirName } from "@/lib/fs-api";
 import { dbUri, fileUri, parseUri } from "@/lib/workspace";
 
@@ -42,6 +43,28 @@ export function paletteKeyFor(e: KeyLike): "files" | "commands" | null {
   if (mod && e.key.toLowerCase() === "p") return e.shiftKey ? "commands" : "files";
   if (e.key === "F1" && !mod && !e.shiftKey) return "commands";
   return null;
+}
+
+/**
+ * Keys the older window-level shortcuts handle (find, replace, find next,
+ * search in folders). Inside the palette they are swallowed, so they don't
+ * open a panel behind the dialog.
+ */
+export function swallowedInPalette(e: KeyLike): boolean {
+  const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
+  const k = e.key.toLowerCase();
+  return (mod && (k === "f" || (k === "h" && !e.shiftKey))) || e.key === "F3";
+}
+
+/**
+ * cmdk filter score for a row. A row's `value` is only its identity (a URI or
+ * an id), so rows that list keywords are matched on those alone; rows without
+ * keywords fall back to their value. Earlier keywords weigh more (cmdk scores
+ * a match near the start higher), so put the name first.
+ */
+export function rankItem(value: string, text: string, keywords: string[] | undefined): number {
+  if (!text) return 1;
+  return keywords?.length ? defaultFilter(keywords.join(" "), text) : defaultFilter(value, text);
 }
 
 /** A 1-based line clamped into 1..lineCount. */
