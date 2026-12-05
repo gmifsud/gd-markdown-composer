@@ -67,6 +67,22 @@ export function rankItem(value: string, text: string, keywords: string[] | undef
   return keywords?.length ? defaultFilter(keywords.join(" "), text) : defaultFilter(value, text);
 }
 
+/**
+ * Rows matching `text`, best first, scored as `rankItem` scores them. The
+ * palette ranks its rows itself instead of letting cmdk do it: cmdk sorts rows
+ * within each group but can't reorder the groups, so a weak match in the first
+ * group would stay above an exact one further down. Equal scores keep their
+ * order (open tabs before recents, documents and folder files).
+ */
+export function rankRows<T>(rows: readonly T[], text: string, keywordsOf: (row: T) => string[]): T[] {
+  if (!text) return [...rows];
+  return rows
+    .map((row, index) => ({ row, index, score: rankItem("", text, keywordsOf(row)) }))
+    .filter(r => r.score > 0)
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .map(r => r.row);
+}
+
 /** A 1-based line clamped into 1..lineCount. */
 export function clampLine(line: number, lineCount: number) {
   return Math.max(1, Math.min(line, Math.max(1, lineCount)));

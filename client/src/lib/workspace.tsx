@@ -5,6 +5,10 @@ import { useLocation, useRoute, useSearch } from "wouter";
 import { isInside } from "@/lib/fs-api";
 import { normalizeRecent, pruneRecent, pushRecent, retargetRecent } from "@/lib/recent";
 import { createDebouncedSave } from "@/lib/debounced-save";
+import {
+  cancelEditorFocus, keepTabModes, keepTabStates, moveTabMode, moveTabState, normalizeTabModes, requestEditorFocus,
+  withTabMode, type TabModes,
+} from "@/lib/tab-state";
 
 /**
  * Workspace state: open folders, open tabs, pins, explorer expansion and
@@ -85,8 +89,11 @@ export interface WorkspaceState {
   recent: string[];
   expanded: string[];
   sidebar: { visible: boolean; width: number; panel: SidebarPanel };
+  /** Each open tab's layout (see lib/tab-state.ts). */
+  tabModes: TabModes;
+  /** Layout of newly opened tabs: the last one chosen. */
   editorMode: EditorMode;
-  /** Layout for .drawio files, remembered separately (they usually want the diagram only). */
+  /** The same for diagram files, remembered separately (they usually want the diagram only). */
   diagramMode: EditorMode;
   /** autoReveal: the explorer follows the active tab (unfolds to and highlights its file). */
   explorer: { sort: ExplorerSort; showDates: boolean; autoReveal: boolean };
@@ -113,6 +120,7 @@ const initialState: WorkspaceState = {
   recent: [],
   expanded: [],
   sidebar: { visible: true, width: SIDEBAR_DEFAULT_WIDTH, panel: "explorer" },
+  tabModes: {},
   editorMode: "split",
   diagramMode: "preview",
   explorer: { sort: "name", showDates: true, autoReveal: false },
@@ -130,6 +138,7 @@ function loadState(): WorkspaceState {
         ...initialState,
         ...parsed,
         recent: normalizeRecent(parsed.recent, isTabUri),
+        tabModes: normalizeTabModes(parsed.tabModes, parsed.openTabs ?? []),
         sidebar: { ...initialState.sidebar, ...parsed.sidebar },
         explorer: { ...initialState.explorer, ...parsed.explorer },
       };
@@ -155,9 +164,9 @@ type Action =
   | { type: "expandMany"; paths: string[] }
   | { type: "sidebar"; patch: Partial<WorkspaceState["sidebar"]> }
   | { type: "pruneDb"; existingIds: number[] }
-  | { type: "editorMode"; mode: EditorMode }
+  | { type: "tabMode"; uri: string; mode: EditorMode; diagram: boolean }
+  | { type: "adoptTabMode"; uri: string; mode: EditorMode }
   | { type: "previewFullWidth"; value: boolean }
-  | { type: "diagramMode"; mode: EditorMode }
   | { type: "explorer"; patch: Partial<WorkspaceState["explorer"]> }
   | { type: "frontMatterOpen"; value: boolean }
   | { type: "compact"; value: boolean }
@@ -198,10 +207,12 @@ function reducer(state: WorkspaceState, action: Action): WorkspaceState {
     }
     case "close": {
       const closing = new Set(action.uris);
+      const openTabs = state.openTabs.filter(u => !closing.has(u));
       return {
         ...state,
-        openTabs: state.openTabs.filter(u => !closing.has(u)),
+        openTabs,
         pinned: state.pinned.filter(u => !closing.has(u)),
+        tabModes: keepTabModes(state.tabModes, openTabs),
       };
     }
     case "retarget": {
@@ -216,7 +227,7 @@ function reducer(state: WorkspaceState, action: Action): WorkspaceState {
       const recent = retargetRecent(state.recent, action.from, action.to);
       return openTabs === state.openTabs && pinned === state.pinned && recent === state.recent
         ? state
-        : { ...state, openTabs, pinned, recent };
+        : { ...state, openTabs, pinned, recent, tabModes: moveTabMode(state.tabModes, action.from, action.to) };
     }
     case "togglePin": {
       const pinned = state.pinned.includes(action.uri)
@@ -278,18 +289,28 @@ function reducer(state: WorkspaceState, action: Action): WorkspaceState {
       return { ...state, compact: action.value };
     case "explorer":
       return { ...state, explorer: { ...state.explorer, ...action.patch } };
-    case "diagramMode":
-      return { ...state, diagramMode: action.mode };
     case "previewFullWidth":
       return { ...state, previewFullWidth: action.value };
-    case "editorMode":
-      return state.editorMode === action.mode ? state : { ...state, editorMode: action.mode };
+    case "tabMode": {
+      const tabModes = withTabMode(state.tabModes, action.uri, action.mode);
+      return action.diagram
+        ? { ...state, tabModes, diagramMode: action.mode }
+        : { ...state, tabModes, editorMode: action.mode };
+    }
+    case "adoptTabMode":
+      // Only the first time a tab is shown: from then on it has a layout of its own.
+      return action.uri in state.tabModes
+        ? state
+        : { ...state, tabModes: withTabMode(state.tabModes, action.uri, action.mode) };
     case "pruneDb": {
       const existing = new Set(action.existingIds.map(dbUri));
       const keep = (u: string) => !u.startsWith("db:") || existing.has(u);
       const recent = pruneRecent(state.recent, keep);
       if (state.openTabs.every(keep) && state.pinned.every(keep) && recent === state.recent) return state;
-      return { ...state, openTabs: state.openTabs.filter(keep), pinned: state.pinned.filter(keep), recent };
+      const openTabs = state.openTabs.filter(keep);
+      return {
+        ...state, openTabs, pinned: state.pinned.filter(keep), recent, tabModes: keepTabModes(state.tabModes, openTabs),
+      };
     }
   }
 }
@@ -325,6 +346,9 @@ function createActions(
 ) {
   return {
     open(uri: string) {
+      // Switching to a tab puts the caret back in its editor.
+      if (uri === current.activeUri) cancelEditorFocus();
+      else requestEditorFocus(uri);
       dispatch({ type: "open", uri, after: current.activeUri });
       current.navigate(hrefFor(uri));
       // The URL now shows `uri`; record that before the next render does, so
@@ -334,6 +358,7 @@ function createActions(
     /** Closes tabs; if the active one closes, moves to its nearest open neighbour. */
     close(uris: string[]) {
       if (uris.length === 0) return;
+      cancelEditorFocus();
       const closing = new Set(uris);
       const { activeUri, state } = current;
       if (activeUri && closing.has(activeUri)) {
@@ -347,6 +372,7 @@ function createActions(
     },
     /** A file moved on disk: its tab (and pin) follow it, and the editor reopens it at the new path. */
     retarget(from: string, to: string) {
+      moveTabState(from, to);
       dispatch({ type: "retarget", from, to });
       // Moves finish asynchronously; `current` holds the tab that is active now, not when the move began.
       if (current.activeUri === from) {
@@ -363,9 +389,11 @@ function createActions(
     expandMany: (paths: string[]) => dispatch({ type: "expandMany", paths }),
     setSidebar: (patch: Partial<WorkspaceState["sidebar"]>) => dispatch({ type: "sidebar", patch }),
     pruneDb: (existingIds: number[]) => dispatch({ type: "pruneDb", existingIds }),
-    setEditorMode: (mode: EditorMode) => dispatch({ type: "editorMode", mode }),
+    /** Changes one tab's layout; it also becomes the layout of newly opened tabs (diagrams keep their own). */
+    setTabMode: (uri: string, mode: EditorMode, diagram: boolean) => dispatch({ type: "tabMode", uri, mode, diagram }),
+    /** Gives a tab shown for the first time its own layout, so later choices in other tabs don't change it. */
+    adoptTabMode: (uri: string, mode: EditorMode) => dispatch({ type: "adoptTabMode", uri, mode }),
     setPreviewFullWidth: (value: boolean) => dispatch({ type: "previewFullWidth", value }),
-    setDiagramMode: (mode: EditorMode) => dispatch({ type: "diagramMode", mode }),
     setExplorer: (patch: Partial<WorkspaceState["explorer"]>) => dispatch({ type: "explorer", patch }),
     setFrontMatterOpen: (value: boolean) => dispatch({ type: "frontMatterOpen", value }),
     setCompact: (value: boolean) => dispatch({ type: "compact", value }),
@@ -423,6 +451,12 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (activeUri) dispatch({ type: "open", uri: activeUri, after: null });
   }, [activeUri]);
+
+  // Closed tabs forget their editor state. The active tab counts as open even
+  // before the effect above has added it to the list.
+  useEffect(() => {
+    keepTabStates(activeUri ? [...state.openTabs, activeUri] : state.openTabs);
+  }, [state.openTabs, activeUri]);
 
   const actions = useMemo(() => createActions(dispatch, current.current), []);
   const value = useMemo(() => ({ state, activeUri, dispatch }), [state, activeUri]);

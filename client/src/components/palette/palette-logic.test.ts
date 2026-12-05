@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import {
-  buildQuickOpenItems, clampLine, paletteKeyFor, parsePaletteQuery, rankItem, swallowedInPalette, type KeyLike,
+  buildQuickOpenItems, clampLine, paletteKeyFor, parsePaletteQuery, rankItem, rankRows, swallowedInPalette, type KeyLike,
 } from "./palette-logic";
 
 test("prefix parsing", () => {
@@ -87,4 +87,29 @@ test("keys swallowed inside the palette", () => {
   expect(swallowedInPalette(key("f"))).toBe(false);
   expect(swallowedInPalette(key("s", { ctrlKey: true }))).toBe(false);
   expect(swallowedInPalette(key("p", { ctrlKey: true }))).toBe(false);
+});
+
+const row = (id: string, keywords: string[]) => ({ id, keywords });
+const ids = (rows: { id: string }[]) => rows.map(r => r.id);
+
+test("rankRows: the best match comes first, whichever group it came from", () => {
+  // An open tab that barely matches must not beat a document that matches exactly.
+  const rows = [row("db:1", ["TabA"]), row("db:2", ["TabB"])];
+  expect(ids(rankRows(rows, "TabB", r => r.keywords))).toEqual(["db:2", "db:1"]);
+});
+
+test("rankRows: a command named after the query beats one whose category happens to match", () => {
+  const rows = [row("file.newJson", ["New JSON Document", "File"]), row("search.find", ["Find in Document", "Search"])];
+  expect(ids(rankRows(rows, "find", r => r.keywords))[0]).toBe("search.find");
+});
+
+test("rankRows: equal matches keep their order (open tabs before recents and documents)", () => {
+  const rows = [row("tab", ["notes.md"]), row("recent", ["notes.md"]), row("doc", ["notes.md"])];
+  expect(ids(rankRows(rows, "notes", r => r.keywords))).toEqual(["tab", "recent", "doc"]);
+});
+
+test("rankRows: rows that don't match are left out; no query keeps everything in order", () => {
+  const rows = [row("a", ["alpha"]), row("b", ["beta"])];
+  expect(ids(rankRows(rows, "alp", r => r.keywords))).toEqual(["a"]);
+  expect(ids(rankRows(rows, "", r => r.keywords))).toEqual(["a", "b"]);
 });

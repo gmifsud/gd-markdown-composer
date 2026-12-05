@@ -1,4 +1,4 @@
-import { useState, useMemo, useRef, useEffect, useDeferredValue } from "react";
+import { useState, useMemo, useRef, useEffect, useCallback, useDeferredValue } from "react";
 import type { ImperativePanelGroupHandle } from "react-resizable-panels";
 import {
   Check, Loader2, CheckCircle2, AlertCircle, Zap, Lock, LockOpen, PenLine, Columns2, Eye, MoveHorizontal,
@@ -12,19 +12,24 @@ import { DrawioFileView, MermaidFileView } from "@/components/editor/diagrams";
 import { SaveButton } from "@/components/editor/save-button";
 import { FindBar, clearPreviewPaint, paintPreview, previewRanges } from "@/components/editor/find";
 import { SourceEditor } from "@/components/editor/source-editor";
-import type { SavedEditor } from "@/components/editor/cm/editor-state";
+import { restoreScroll } from "@/components/editor/restore-scroll";
 import { findInDoc, replaceMatchesSpec, type Range } from "@/components/editor/cm/find";
 import { frontMatterEnd } from "@/components/editor/cm/front-matter-fold";
+import { scriptLanguage } from "@/components/editor/cm/script-language";
 import { EditorSelection } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { useRootFolderOf } from "@/components/layout/path-actions";
 import { useRevealInExplorer } from "@/components/layout/explorer-reveal";
 import { splitFrontMatter } from "@/lib/markdown-source";
 import { EMPTY_ANALYSIS, analyzeJson, analyzeYaml } from "@/lib/structured";
+import { jsonLossRisk, jsonToYaml, sortJsonKeys, sortYamlKeys, yamlToJson } from "@/lib/structured-tools";
+import { countTables, tableEdits } from "@/components/editor/cm/markdown-table";
+import { copyText } from "@/lib/fs-api";
 import { useAutosave, type Saver } from "@/hooks/use-autosave";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useToast } from "@/hooks/use-toast";
 import { useWorkspace, useWorkspaceActions, type EditorMode } from "@/lib/workspace";
+import { resumeUnsaved, tabState, takeEditorFocus } from "@/lib/tab-state";
 import { clearActiveEditor, publishActiveEditor, registerRevealHandler } from "@/lib/active-editor";
 import { useRegisterCommands } from "@/lib/commands";
 import type { FileKind } from "@shared/fs";
@@ -120,19 +125,28 @@ function ModeSwitch({ mode, onChange }: { mode: EditorMode; onChange(mode: Edito
 
 /** Mount with a `key` per document: state is initialised from the source once. */
 export function Editor({ source }: EditorProps) {
-  const [content, setContent] = useState(source.content);
-  const [title, setTitle] = useState(source.title);
+  // What this tab remembers while another is shown (lib/tab-state.ts),
+  // including edits that weren't saved when it was left.
+  const [saved] = useState(() => tabState(source.uri));
+  const [resumed] = useState(() => resumeUnsaved(saved.unsaved, { content: source.content, title: source.title }));
+  const [content, setContent] = useState(resumed?.edits.content ?? source.content);
+  const [title, setTitle] = useState(resumed?.edits.title ?? source.title);
   const isMobile = useIsMobile();
   const { toast } = useToast();
   const { state: workspace } = useWorkspace();
-  const { setEditorMode, setDiagramMode, setPreviewFullWidth, setCompact, setFrontMatterOpen } = useWorkspaceActions();
+  const { setTabMode, adoptTabMode, setPreviewFullWidth, setCompact, setFrontMatterOpen } = useWorkspaceActions();
   const isDrawio = source.fileType === "drawio";
   const isHtml = source.fileType === "html";
   const isMermaid = source.fileType === "mermaid";
-  // Diagram files remember their own layout (they usually want the diagram only).
+  // Each tab has its own layout, starting from the last one chosen (diagram
+  // files have a starting layout of their own: they usually want the diagram only).
   const isDiagramFile = isDrawio || isMermaid;
-  const mode = isDiagramFile ? workspace.diagramMode : workspace.editorMode;
-  const setMode = isDiagramFile ? setDiagramMode : setEditorMode;
+  const mode = workspace.tabModes[source.uri] ?? (isDiagramFile ? workspace.diagramMode : workspace.editorMode);
+  const setMode = (next: EditorMode) => setTabMode(source.uri, next, isDiagramFile);
+  useEffect(() => adoptTabMode(source.uri, mode),
+    // Once per tab: what it starts with.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [source.uri]);
   const fullWidth = workspace.previewFullWidth;
   const compact = workspace.compact;
   const rootFolderOf = useRootFolderOf();
@@ -150,13 +164,28 @@ export function Editor({ source }: EditorProps) {
 
   const [locked, setLocked] = useState(!!source.startLocked);
   // The source editor's view while it is shown, and what it leaves behind when
-  // a layout switch unmounts it (undo history, selection, scroll).
+  // a layout or tab switch unmounts it (undo history, selection, scroll).
   const viewRef = useRef<EditorView | null>(null);
-  const editorCache = useRef<SavedEditor | null>(null);
   // Bumped when the editor mounts or unmounts (layout switches), so values
   // computed from viewRef during render are recomputed.
   const [viewVersion, setViewVersion] = useState(0);
   const previewScrollRef = useRef<HTMLDivElement | null>(null);
+  // Attaching and detaching the preview restores and remembers its scroll position.
+  const restoring = useRef<{ stop(): boolean } | null>(null);
+  const attachPreview = useCallback((el: HTMLDivElement | null) => {
+    const previous = previewScrollRef.current;
+    // Still on the way to the remembered position (content loading): keep that one.
+    if (previous && !restoring.current?.stop()) saved.previewScroll = previous.scrollTop;
+    previewScrollRef.current = el;
+    restoring.current = el ? restoreScroll(el, saved.previewScroll) : null;
+  }, [saved]);
+  // Switching to this tab puts the caret back where it was, unless focus is
+  // somewhere that should keep it (an explorer row, a dialog).
+  useEffect(() => {
+    if (!takeEditorFocus(source.uri)) return;
+    const focused = window.document.activeElement;
+    if (!focused || focused === window.document.body || focused.getAttribute("role") === "tab") viewRef.current?.focus();
+  }, [source.uri]);
 
   // Share the live text with the Outline panel.
   useEffect(() => {
@@ -338,6 +367,8 @@ export function Editor({ source }: EditorProps) {
     source.onUnlock?.();
   };
   const isPlainText = source.fileType === "text";
+  // Scripts and other code files: their language, from the file name (null for plain text).
+  const scriptName = isPlainText ? scriptLanguage(source.path)?.name ?? null : null;
   const isJson = source.fileType === "json";
   const isYaml = source.fileType === "yaml";
   const isStructured = isJson || isYaml;
@@ -347,7 +378,7 @@ export function Editor({ source }: EditorProps) {
     { content, title },
     { content: source.content, title: source.title },
     source.save ?? noopSave,
-    { enabled: !readOnly },
+    { enabled: !readOnly, initialConflict: resumed?.conflict, keep: saved },
   );
 
   // Previews, diagrams and validation render from a deferred copy of the text:
@@ -371,11 +402,68 @@ export function Editor({ source }: EditorProps) {
       return;
     }
     if (!current.formatted) return;
+    // Formatting goes through JavaScript, which would silently change some JSON.
+    const risk = isJson ? jsonLossRisk(content) : null;
+    if (risk) {
+      toast({ title: "Not formatted", description: risk, variant: "destructive" });
+      return;
+    }
     // Through the editor, so Ctrl+Z undoes the formatting.
     const view = viewRef.current;
     if (view) view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: current.formatted }, userEvent: "input.format" });
     else setContent(current.formatted);
     toast({ description: `${formatLabel} formatted successfully` });
+  };
+
+  // ── Helpers (palette commands): sort keys, convert, line up tables ─────────
+  /** The text as the editor holds it (editor positions), or the live text when no source is shown. */
+  const editorText = () => viewRef.current?.state.doc.toString() ?? content;
+  /** Applies edits through the editor, so Ctrl+Z undoes them. */
+  const applyEdits = (edits: { from: number; to: number; insert: string }[]) => {
+    const view = viewRef.current;
+    if (view) view.dispatch({ changes: edits, userEvent: "input.format" });
+    else setContent(edits.reduceRight((out, e) => out.slice(0, e.from) + e.insert + out.slice(e.to), content));
+  };
+  /** Rewrites the document with `transform`, or explains why it didn't. */
+  const rewrite = (name: string, transform: (text: string) => string, done: string, unchanged: string) => {
+    const text = editorText();
+    let result: string;
+    try {
+      result = transform(text);
+    } catch (err) {
+      toast({ title: `${name}: not changed`, description: (err as Error).message, variant: "destructive" });
+      return;
+    }
+    if (result === text) {
+      toast({ description: unchanged });
+      return;
+    }
+    applyEdits([{ from: 0, to: text.length, insert: result }]);
+    toast({ description: done });
+  };
+  const copyConverted = (name: string, convert: (text: string) => string) => {
+    let result: string;
+    try {
+      result = convert(editorText());
+    } catch (err) {
+      toast({ title: `${name}: not copied`, description: (err as Error).message, variant: "destructive" });
+      return;
+    }
+    copyText(result).then(
+      () => toast({ description: `Copied as ${name.replace(/^Copy as /, "")}` }),
+      () => toast({ description: "Couldn't copy to the clipboard", variant: "destructive" }),
+    );
+  };
+  const sortKeys = () => rewrite("Sort Keys", isJson ? sortJsonKeys : sortYamlKeys, "Keys sorted", "Keys are already sorted");
+  const lineUpTables = () => {
+    const text = editorText();
+    const edits = tableEdits(text);
+    if (edits.length === 0) {
+      toast({ description: countTables(text) > 0 ? "Tables are already lined up" : "No tables in this document" });
+      return;
+    }
+    applyEdits(edits);
+    toast({ description: `Lined up ${edits.length} table${edits.length === 1 ? "" : "s"}` });
   };
 
   const handleSaveAs = () => {
@@ -411,6 +499,7 @@ export function Editor({ source }: EditorProps) {
     flush, openFind, setMode, mode, readOnly, canReplace, isPlainText, isMobile, isMarkdown, compact, fullWidth,
     frontMatterOpen: workspace.frontMatterOpen, hasFrontMatter: !!frontMatter?.block,
     fullWidthAvailable: !isPlainText && !isStructured && !isDiagramFile && !isMobile && mode !== "edit",
+    isJson, isYaml, handleFormat, sortKeys, lineUpTables, copyConverted,
   };
   const live = useRef(liveNow);
   live.current = liveNow;
@@ -443,6 +532,30 @@ export function Editor({ source }: EditorProps) {
     {
       id: "search.replace", title: "Replace in Document", category: "Search", keys: "Mod+H",
       when: () => live.current.canReplace, run: () => live.current.openFind(true),
+    },
+    // Helpers for the document's format. They edit through the editor (Ctrl+Z
+    // undoes them) and refuse, with the reason, rather than change the data.
+    {
+      id: "format.document", title: "Format Document", category: "Format",
+      when: () => (live.current.isJson || live.current.isYaml) && !live.current.readOnly,
+      run: () => live.current.handleFormat(),
+    },
+    {
+      id: "format.sortKeys", title: "Sort Keys", category: "Format",
+      when: () => (live.current.isJson || live.current.isYaml) && !live.current.readOnly,
+      run: () => live.current.sortKeys(),
+    },
+    {
+      id: "format.copyAsYaml", title: "Copy as YAML", category: "Format",
+      when: () => live.current.isJson, run: () => live.current.copyConverted("Copy as YAML", jsonToYaml),
+    },
+    {
+      id: "format.copyAsJson", title: "Copy as JSON", category: "Format",
+      when: () => live.current.isYaml, run: () => live.current.copyConverted("Copy as JSON", yamlToJson),
+    },
+    {
+      id: "format.tables", title: "Format Tables", category: "Format",
+      when: () => live.current.isMarkdown && !live.current.readOnly, run: () => live.current.lineUpTables(),
     },
   ], [source.uri]);
 
@@ -489,6 +602,7 @@ export function Editor({ source }: EditorProps) {
       value={content}
       onDocChange={setContent}
       fileType={source.fileType}
+      fileName={source.path}
       readOnly={readOnly}
       wrap={wrap}
       compact={tight}
@@ -498,7 +612,7 @@ export function Editor({ source }: EditorProps) {
       highlights={findHighlights}
       invalid={invalid}
       viewRef={viewRef}
-      cache={editorCache}
+      cache={saved}
       onViewChange={() => setViewVersion(v => v + 1)}
       data-testid="source-editor"
     />
@@ -533,7 +647,7 @@ export function Editor({ source }: EditorProps) {
           {isDrawio ? <DrawioFileView xml={deferredContent} /> : <MermaidFileView code={deferredContent} />}
         </div>
       ) : (
-        <div ref={previewScrollRef} className={`flex-1 overflow-y-auto ${compact ? "px-4 py-3 md:px-6" : "p-6 md:p-8"}`}>
+        <div ref={attachPreview} className={`flex-1 overflow-y-auto ${compact ? "px-4 py-3 md:px-6" : "p-6 md:p-8"}`}>
           {isStructured ? structuredPreview : (
             <MarkdownPreview
               content={deferredContent}
@@ -578,6 +692,15 @@ export function Editor({ source }: EditorProps) {
           </div>
         )}
         <div className="flex items-center gap-2 md:gap-3 shrink-0">
+          {scriptName && (
+            <span
+              className="text-[11px] font-medium text-gray-500 bg-gray-100 rounded-full px-2.5 py-1 whitespace-nowrap"
+              title={`Highlighted as ${scriptName}. Ctrl+/ comments lines out; brackets close themselves.`}
+              data-testid="language-badge"
+            >
+              {scriptName}
+            </span>
+          )}
           {!isPlainText && !isMobile && <ModeSwitch mode={mode} onChange={setMode} />}
           {!isPlainText && !isStructured && !isDiagramFile && !isMobile && mode !== "edit" && (
             <button
@@ -723,7 +846,7 @@ export function Editor({ source }: EditorProps) {
               <TabsContent value="edit" className="flex-1 p-0 m-0 data-[state=active]:flex flex-col min-h-0">
                 {sourceEditor({ compact: false, invalid: !!analysis.error })}
               </TabsContent>
-              <TabsContent ref={previewScrollRef} value="preview" className="flex-1 overflow-y-auto p-5 m-0 data-[state=active]:block min-h-0 bg-[#fafafa]">
+              <TabsContent ref={attachPreview} value="preview" className="flex-1 overflow-y-auto p-5 m-0 data-[state=active]:block min-h-0 bg-[#fafafa]">
                 {isHtml ? (
                   <iframe
                     title={`${title} preview`}
