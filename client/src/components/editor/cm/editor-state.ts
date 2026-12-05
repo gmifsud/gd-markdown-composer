@@ -11,10 +11,13 @@ import { markdownFormattingKeymap } from "./markdown-commands";
 import { frontMatterFold } from "./front-matter-fold";
 import { findHighlightField } from "./find";
 import { languageFor, languageLabel } from "./languages";
+import { codeEditing, scriptLanguage } from "./script-language";
 import { editorHighlight, editorTheme } from "./theme";
 
 export interface SourceEditorConfig {
   fileType: FileKind;
+  /** The file's name, for text files whose language comes from it (scripts). */
+  fileName?: string;
   readOnly: boolean;
   /** Soft-wrap long lines (off for plain text files). */
   wrap: boolean;
@@ -82,6 +85,7 @@ export function structuredDiagnostics(state: EditorState): Diagnostic[] {
 const themeSlot = new Compartment();
 const wrapSlot = new Compartment();
 const readOnlySlot = new Compartment();
+const languageSlot = new Compartment();
 
 const themeFor = (config: SourceEditorConfig) => editorTheme(config.compact);
 const wrapFor = (config: SourceEditorConfig) => (config.wrap ? EditorView.lineWrapping : []);
@@ -94,6 +98,8 @@ function buildExtensions(text: string, config: SourceEditorConfig): Extension[] 
   const { fileType } = config;
   const isMarkdown = fileType === "md";
   const linted = fileType === "json" || fileType === "yaml";
+  // Code and data get code-editing help; Markdown and unrecognised text are prose.
+  const isCode = fileType === "text" ? scriptLanguage(config.fileName) !== null : !isMarkdown;
   return [
     fileLineBreak.of(lineSeparatorOf(text)),
     history(),
@@ -106,7 +112,8 @@ function buildExtensions(text: string, config: SourceEditorConfig): Extension[] 
     isMarkdown ? Prec.high(keymap.of(markdownFormattingKeymap)) : [],
     keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
     // markdown() also adds its own keymap: Enter continues lists, Backspace removes markup.
-    languageFor(fileType),
+    languageSlot.of(languageFor(fileType, config.fileName)),
+    isCode ? codeEditing() : [],
     editorHighlight,
     themeSlot.of(themeFor(config)),
     wrapSlot.of(wrapFor(config)),
@@ -117,15 +124,24 @@ function buildExtensions(text: string, config: SourceEditorConfig): Extension[] 
       : [],
     findHighlightField,
     linted ? [linter(view => structuredDiagnostics(view.state), { delay: 300 }), lintGutter()] : [],
-    EditorView.contentAttributes.of({ "aria-label": `${languageLabel(fileType)} source` }),
+    EditorView.contentAttributes.of({ "aria-label": `${languageLabel(fileType, config.fileName)} source` }),
     EditorView.updateListener.of(update => {
       if (update.docChanged) config.onDocChange(docText(update.state));
     }),
   ];
 }
 
-export function createEditorState(text: string, config: SourceEditorConfig): EditorState {
-  return EditorState.create({ doc: text, extensions: buildExtensions(text, config) });
+/**
+ * A new editor state. `previous` is the state this document had before its
+ * text changed elsewhere: its undo history no longer applies, but the
+ * selection is kept, limited to the new text.
+ */
+export function createEditorState(text: string, config: SourceEditorConfig, previous?: EditorState): EditorState {
+  const state = EditorState.create({ doc: text, extensions: buildExtensions(text, config) });
+  if (!previous) return state;
+  const { anchor, head } = previous.selection.main;
+  const end = state.doc.length;
+  return state.update({ selection: { anchor: Math.min(anchor, end), head: Math.min(head, end) } }).state;
 }
 
 /** Effects that apply new read-only, wrap and spacing settings to a running editor. */
@@ -135,6 +151,11 @@ export function reconfigure(config: SourceEditorConfig): StateEffect<unknown>[] 
     wrapSlot.reconfigure(wrapFor(config)),
     readOnlySlot.reconfigure(readOnlyFor(config)),
   ];
+}
+
+/** Applies a script's language once it has loaded (see loadScriptLanguage). */
+export function languageLoaded(config: SourceEditorConfig): StateEffect<unknown> {
+  return languageSlot.reconfigure(languageFor(config.fileType, config.fileName));
 }
 
 /**

@@ -4,6 +4,7 @@ import path from "path";
 import fs from "fs";
 import { execSync } from "child_process";
 import runtimeErrorOverlay from "@replit/vite-plugin-runtime-error-modal";
+import versionInfo from "./script/version-info.cjs";
 
 const pkg = JSON.parse(
   fs.readFileSync(path.resolve(import.meta.dirname, "package.json"), "utf8"),
@@ -24,15 +25,14 @@ function resolveGitSha(): string {
   }
 }
 
+// Same rules as the installer (electron/build-version.cjs): `bun run package`
+// sets BUILD_NUMBER for both steps, so the page and the installer match.
 const baseVersion = pkg.version || "1.0.0";
-const buildNumber =
-  process.env.BUILD_NUMBER ||
-  process.env.GITHUB_RUN_NUMBER ||
-  (pkg.buildNumber ? String(pkg.buildNumber) : "");
+const buildNumber = versionInfo.resolveBuildNumber(pkg, process.env);
 const appVersion =
   process.env.APP_VERSION ||
   process.env.VITE_APP_VERSION ||
-  (buildNumber ? `${baseVersion}.${buildNumber}` : baseVersion);
+  versionInfo.fullVersion(baseVersion, buildNumber);
 const gitSha = resolveGitSha();
 const buildDate = process.env.BUILD_DATE || new Date().toISOString();
 

@@ -56,8 +56,17 @@ export function editorTheme(compact: boolean) {
   });
 }
 
-/** Token colours for Markdown, JSON, YAML, HTML and XML. */
+/** Token colours for Markdown, JSON, YAML, HTML, XML and scripts. */
 export const editorHighlight = syntaxHighlighting(HighlightStyle.define([
+  // Code (scripts): listed first, so the more specific rules below win for shared tags.
+  { tag: [t.function(t.variableName), t.function(t.propertyName), t.macroName], color: "#1d4ed8" },
+  { tag: [t.definition(t.variableName), t.definition(t.function(t.variableName))], color: "#1e3a8a" },
+  { tag: [t.typeName, t.className, t.namespace], color: "#0f766e" },
+  { tag: [t.operator, t.operatorKeyword], color: "#6b7280" },
+  { tag: [t.special(t.variableName), t.self, t.atom], color: "#b45309" },
+  { tag: [t.regexp, t.escape, t.special(t.string)], color: "#c2410c" },
+  { tag: [t.labelName, t.annotation], color: "#a21caf" },
+  { tag: t.invalid, color: "#dc2626" },
   { tag: t.heading, fontWeight: "600", color: "#111827" },
   { tag: t.emphasis, fontStyle: "italic" },
   { tag: t.strong, fontWeight: "600" },

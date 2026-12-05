@@ -257,17 +257,30 @@ If icons are omitted, electron-builder uses a default Electron icon.
 
 ```bash
 # Current platform only
-bunx electron-builder --config electron-builder.yml
+bun run package
 
 # Windows installer (.exe via NSIS)
-bunx electron-builder --win --config electron-builder.yml
+bun run package --win
 
 # macOS disk image (.dmg)
-bunx electron-builder --mac --config electron-builder.yml
+bun run package --mac
 
 # Linux AppImage
-bunx electron-builder --linux --config electron-builder.yml
+bun run package --linux
 ```
+
+`bun run package` builds the app (step 1 included) and packages it with one build number. The installer, the executable's file version and the About dialog all show the same full version, for example `1.0.0.8`. Any extra arguments go to electron-builder.
+
+#### Versions and releases
+
+The full version is `<version>.<buildNumber>`. Both parts live in `package.json` and are read through `script/version-info.cjs`.
+
+| Part | Changes when | How |
+|---|---|---|
+| `buildNumber` | Every desktop package | `bun run package` uses one more than the highest of `package.json`'s number and the builds already in `electron-dist/`, and saves it to `package.json` once packaging succeeds. Commit that change. In CI, `BUILD_NUMBER` or `GITHUB_RUN_NUMBER` is used instead, and `package.json` is left alone. |
+| `version` | A release | `bun run version:bump patch` (or `minor` / `major`). Commit `package.json` and tag the release, for example `v1.0.1`. |
+
+The build number keeps counting across versions, so every installer's file version is unique. `bun run build` and `bun run dev` never change either number; they show the last packaged build's version.
 
 > **Cross-compilation note:** Building a Windows installer from macOS/Linux (or vice versa) requires additional setup. For reliable cross-platform builds, run each command on its target OS, or use a CI pipeline (GitHub Actions, etc.).
 
@@ -284,10 +297,11 @@ The packaged app still connects to PostgreSQL via `DATABASE_URL`. The end user m
 | Command | Description |
 |---|---|
 | `bun run electron-dev` | Start dev server + Electron window together |
-| `bunx electron-builder --config electron-builder.yml` | Package for the current platform |
-| `bunx electron-builder --win --config electron-builder.yml` | Package for Windows |
-| `bunx electron-builder --mac --config electron-builder.yml` | Package for macOS |
-| `bunx electron-builder --linux --config electron-builder.yml` | Package for Linux |
+| `bun run package` | Build and package for the current platform (next build number) |
+| `bun run package --win` | Build and package for Windows |
+| `bun run package --mac` | Build and package for macOS |
+| `bun run package --linux` | Build and package for Linux |
+| `bun run version:bump <major\|minor\|patch>` | Start a new release version |
 | `bun script/fetch-bun.mjs --all` | Refresh bundled Bun binaries for every platform |
 
 ---

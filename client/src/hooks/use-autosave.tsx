@@ -4,6 +4,7 @@ import { FsConflictError, FsNotFoundError } from "@/lib/fs-api";
 import { registerPendingSave } from "@/lib/pending-saves";
 import { useToast } from "@/hooks/use-toast";
 import { ToastAction } from "@/components/ui/toast";
+import type { UnsavedEdits } from "@/lib/tab-state";
 
 export interface Snapshot {
   content: string;
@@ -27,6 +28,10 @@ interface AutosaveOptions {
   delay?: number;
   /** Read-only documents never save. */
   enabled?: boolean;
+  /** Start paused, as after a conflict (edits brought back to a document that changed meanwhile). */
+  initialConflict?: boolean;
+  /** Where edits still unsaved when the editor goes away are left, so they can be brought back. */
+  keep?: { unsaved: UnsavedEdits | null };
 }
 
 /**
@@ -39,7 +44,7 @@ interface AutosaveOptions {
  * Mount one instance per document (key the component by the document).
  */
 export function useAutosave(current: Snapshot, initial: Snapshot, save: Saver, options: AutosaveOptions = {}) {
-  const { delay = 1000, enabled = true } = options;
+  const { delay = 1000, enabled = true, initialConflict = false, keep } = options;
   const { toast } = useToast();
   const [, rerender] = useReducer((n: number) => n + 1, 0);
 
@@ -52,7 +57,7 @@ export function useAutosave(current: Snapshot, initial: Snapshot, save: Saver, o
   const inFlight = useRef<Snapshot | null>(null);
   const queue = useRef<Promise<unknown>>(Promise.resolve());
   const gone = useRef(false);
-  const conflict = useRef(false);
+  const conflict = useRef(initialConflict);
 
   const isDirty = useCallback(
     () => enabled && !gone.current && !sameSnapshot(latest.current, inFlight.current ?? saved.current),
@@ -61,6 +66,17 @@ export function useAutosave(current: Snapshot, initial: Snapshot, save: Saver, o
 
   // `flush` is defined below; the conflict toast needs to call it.
   const flushRef = useRef<(force?: boolean) => Promise<boolean>>(async () => true);
+  const showConflictRef = useRef(() => {});
+  showConflictRef.current = () => toast({
+    title: "File changed on disk",
+    description: "It was modified outside the editor. Your edits are not saved yet.",
+    variant: "destructive",
+    action: (
+      <ToastAction altText="Overwrite the file with your edits" onClick={() => void flushRef.current(true)}>
+        Overwrite
+      </ToastAction>
+    ),
+  });
 
   const send = useCallback((snapshot: Snapshot, keepalive: boolean, force: boolean): Promise<boolean> => {
     inFlight.current = snapshot;
@@ -80,16 +96,7 @@ export function useAutosave(current: Snapshot, initial: Snapshot, save: Saver, o
         }
         if (err instanceof FsConflictError) {
           conflict.current = true;
-          toast({
-            title: "File changed on disk",
-            description: "It was modified outside the editor. Your edits are not saved yet.",
-            variant: "destructive",
-            action: (
-              <ToastAction altText="Overwrite the file with your edits" onClick={() => void flushRef.current(true)}>
-                Overwrite
-              </ToastAction>
-            ),
-          });
+          showConflictRef.current();
           return false;
         }
         toast({ title: "Error", description: "Failed to save", variant: "destructive" });
@@ -103,6 +110,12 @@ export function useAutosave(current: Snapshot, initial: Snapshot, save: Saver, o
 
   /** Queued save of the latest edits. */
   const flush = useCallback((force = false): Promise<boolean> => {
+    // While paused by a conflict, saving replaces the other changes: only after
+    // the user confirms (Overwrite), never from Save or Ctrl+S alone.
+    if (conflict.current && !force) {
+      if (isDirty()) showConflictRef.current();
+      return Promise.resolve(false);
+    }
     const run = queue.current.then(() => (isDirty() ? send({ ...latest.current }, false, force) : true));
     queue.current = run.catch(() => undefined);
     return run;
@@ -134,9 +147,20 @@ export function useAutosave(current: Snapshot, initial: Snapshot, save: Saver, o
     const unregister = registerPendingSave({ isDirty, flush: () => flush(), flushOnUnload });
     return () => {
       unregister();
-      if (!conflict.current) void flush();
+      // The editor is going away (another tab shown): leave unsaved edits with
+      // the tab, until the save below succeeds. A conflict isn't saved here at
+      // all; its edits come back, still paused, when the tab is shown again.
+      const left: UnsavedEdits | null = isDirty()
+        ? { edits: { ...latest.current }, base: saved.current, conflict: conflict.current }
+        : null;
+      if (keep) keep.unsaved = left;
+      if (!conflict.current) {
+        void flush().then(ok => {
+          if (ok && keep && keep.unsaved === left) keep.unsaved = null;
+        });
+      }
     };
-  }, [enabled, isDirty, flush, flushOnUnload]);
+  }, [enabled, isDirty, flush, flushOnUnload, keep]);
 
   const status: SaveStatus = inFlight.current
     ? "saving"
