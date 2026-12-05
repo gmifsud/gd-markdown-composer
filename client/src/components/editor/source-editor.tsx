@@ -1,8 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, type MutableRefObject } from "react";
 import { EditorView } from "@codemirror/view";
 import {
-  createEditorState, docText, reconfigure, restoreEditorState, type SavedEditor, type SourceEditorConfig,
+  createEditorState, docText, languageLoaded, reconfigure, restoreEditorState, type SavedEditor, type SourceEditorConfig,
 } from "@/components/editor/cm/editor-state";
+import { loadScriptLanguage, scriptLanguage } from "@/components/editor/cm/script-language";
 import { setFrontMatterHidden } from "@/components/editor/cm/front-matter-fold";
 import { setFindHighlights, type Range } from "@/components/editor/cm/find";
 
@@ -10,8 +11,8 @@ interface SourceEditorProps extends SourceEditorConfig {
   value: string;
   /** Set to the live view while mounted, null otherwise. */
   viewRef: MutableRefObject<EditorView | null>;
-  /** Survives remounts (layout switches): undo history, selection and scroll come back. */
-  cache: MutableRefObject<SavedEditor | null>;
+  /** Survives remounts (layout and tab switches): undo history, selection and scroll come back. */
+  cache: { current: SavedEditor | null };
   highlights?: { ranges: Range[]; current: number };
   /** Red edge, for JSON/YAML that doesn't parse. */
   invalid?: boolean;
@@ -46,8 +47,10 @@ export function SourceEditor({
     };
     const saved = cache.current;
     const restored = saved ? restoreEditorState(saved.state, value, stable) : null;
-    const created = new EditorView({ state: restored ?? createEditorState(value, stable), parent: host.current! });
+    const created = new EditorView({ state: restored ?? createEditorState(value, stable, saved?.state), parent: host.current! });
     if (restored && saved) created.dispatch({ effects: saved.scroll });
+    // The text changed elsewhere: the old scroll position no longer applies, so show the caret.
+    else if (saved) created.dispatch({ effects: EditorView.scrollIntoView(created.state.selection.main, { y: "center" }) });
     emitted.current = value;
     view.current = created;
     viewRef.current = created;
@@ -65,7 +68,17 @@ export function SourceEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const { readOnly, wrap, compact, fileType, frontMatterHidden } = config;
+  const { readOnly, wrap, compact, fileType, frontMatterHidden, fileName } = config;
+  // A script's language loads on demand; highlighting appears when it arrives.
+  useEffect(() => {
+    if (fileType !== "text" || !scriptLanguage(fileName) || scriptLanguage(fileName)?.support) return;
+    let live = true;
+    void loadScriptLanguage(fileName).then(
+      () => { if (live) view.current?.dispatch({ effects: languageLoaded(latest.current) }); },
+      () => {}, // Offline or a missing chunk: the file stays plain text.
+    );
+    return () => { live = false; };
+  }, [fileType, fileName]);
   useEffect(() => {
     view.current?.dispatch({ effects: reconfigure({ ...latest.current, readOnly, wrap, compact }) });
   }, [readOnly, wrap, compact]);

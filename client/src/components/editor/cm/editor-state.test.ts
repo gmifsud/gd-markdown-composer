@@ -67,6 +67,20 @@ test("restoreEditorState keeps undo history", () => {
   expect(restoreEditorState(s, "different", cfg)).toBeNull();
 });
 
+test("restoreEditorState keeps the selection", () => {
+  const s = createEditorState("hello world", cfg).update({ selection: { anchor: 6, head: 11 } }).state;
+  const { anchor, head } = restoreEditorState(s, "hello world", cfg)!.selection.main;
+  expect([anchor, head]).toEqual([6, 11]);
+});
+
+test("text changed since it was saved: the selection is kept within the new text", () => {
+  const s = createEditorState("hello world", cfg).update({ selection: { anchor: 6, head: 11 } }).state;
+  const longer = createEditorState("hello world, again", cfg, s).selection.main;
+  expect([longer.anchor, longer.head]).toEqual([6, 11]);
+  const shorter = createEditorState("hello", cfg, s).selection.main;
+  expect([shorter.anchor, shorter.head]).toEqual([5, 5]);
+});
+
 test("JSON errors without a position in the message are placed by the syntax tree", () => {
   // JavaScriptCore (bun) and current V8 both omit the position for an unexpected token.
   const s = createEditorState('{"a": 1,\n  "b": }', { ...cfg, fileType: "json" });

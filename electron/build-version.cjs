@@ -2,15 +2,17 @@
 
 const fs = require('fs');
 const path = require('path');
+const { fullVersion, resolveBuildNumber } = require('../script/version-info.cjs');
 
 /**
- * Generates / increments the build number for electron-builder so every
- * packaged installer and executable has a unique version (e.g. 1.0.0.1).
+ * electron-builder config: stamps the installer and executable with the full
+ * version (e.g. 1.0.0.8) and writes the build number into the packaged
+ * package.json, where electron/main.cjs reads it for the About dialog.
  *
- * - In CI, set BUILD_NUMBER or GITHUB_RUN_NUMBER to use the CI run number
- *   without modifying package.json on disk.
- * - Locally, computes the next buildNumber up front and persists it to
- *   package.json only after all artifacts finish building successfully.
+ * It uses the same build number the page was built with (BUILD_NUMBER, set by
+ * `bun run package` for both steps, or package.json's buildNumber), so the
+ * installer and the About dialog always agree. Choosing and saving the next
+ * number is the job of script/package-desktop.mjs, not of this file.
  */
 module.exports = function resolveBuildVersionConfig() {
   if (globalThis.__mdcBuildVersionConfig) {
@@ -20,32 +22,15 @@ module.exports = function resolveBuildVersionConfig() {
   const pkgPath = path.resolve(__dirname, '..', 'package.json');
   const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
 
-  const ciBuildNumber = process.env.BUILD_NUMBER || process.env.GITHUB_RUN_NUMBER;
-  const isCiOverride = Boolean(ciBuildNumber && String(ciBuildNumber).trim() !== '');
-  const nextBuild = (Number(pkg.buildNumber) || 0) + 1;
-  const buildNumber = isCiOverride ? String(ciBuildNumber).trim() : String(nextBuild);
+  const buildNumber = resolveBuildNumber(pkg, process.env);
+  const buildVersion = fullVersion(String(pkg.version || '1.0.0'), buildNumber);
 
-  const baseVersion = String(pkg.version || '1.0.0');
-  const buildVersion = `${baseVersion}.${buildNumber}`;
-
-  console.log(`[build-version] Packaging version ${buildVersion} (build #${buildNumber})`);
+  console.log(`[build-version] Packaging version ${buildVersion}${buildNumber ? ` (build #${buildNumber})` : ''}`);
 
   const config = {
-    buildNumber,
+    ...(buildNumber ? { buildNumber } : {}),
     buildVersion,
-    extraMetadata: {
-      buildNumber,
-    },
-    ...(isCiOverride
-      ? {}
-      : {
-        afterAllArtifactBuild: () => {
-          const latestPkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-          latestPkg.buildNumber = nextBuild;
-          fs.writeFileSync(pkgPath, JSON.stringify(latestPkg, null, 2) + '\n', 'utf8');
-          return [];
-        },
-      }),
+    extraMetadata: { buildNumber },
   };
 
   globalThis.__mdcBuildVersionConfig = config;
