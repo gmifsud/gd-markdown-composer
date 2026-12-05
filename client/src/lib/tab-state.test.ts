@@ -1,7 +1,7 @@
 import { beforeEach, expect, test } from "bun:test";
 import {
   cancelEditorFocus, keepTabModes, keepTabStates, moveTabMode, moveTabState, normalizeTabModes,
-  requestEditorFocus, resetTabStates, resumeUnsaved, tabState, takeEditorFocus, withTabMode,
+  editsToLeave, requestEditorFocus, resetTabStates, resumeUnsaved, tabState, takeEditorFocus, withTabMode,
 } from "./tab-state";
 import type { SavedEditor } from "@/components/editor/cm/editor-state";
 
@@ -120,3 +120,30 @@ test("closing a tab forgets its unsaved edits", () => {
   keepTabStates([]);
   expect(tabState("db:1").unsaved).toBeNull();
 });
+
+// ── What an editor leaves when it goes away ──────────────────────────────────
+
+const leaving = (patch: Partial<Parameters<typeof editsToLeave>[0]>) => editsToLeave({
+  latest: snap("disk"), saved: snap("disk"), conflict: false, saving: false, editable: true, ...patch,
+});
+
+test("a clean editor leaves nothing and the next one needn't wait", () =>
+  expect(leaving({})).toEqual({ unsaved: null, save: false }));
+
+test("unsaved edits are left with the tab, on the last saved version, and saved", () =>
+  expect(leaving({ latest: snap("mine") }))
+    .toEqual({ unsaved: { edits: snap("mine"), base: snap("disk"), conflict: false }, save: true }));
+
+test("edits whose save is still on its way are left too, until it is confirmed", () =>
+  expect(leaving({ latest: snap("mine"), saving: true }))
+    .toEqual({ unsaved: { edits: snap("mine"), base: snap("disk"), conflict: false }, save: true }));
+
+test("a save on its way is waited for even when the text is back to the saved version", () =>
+  expect(leaving({ saving: true })).toEqual({ unsaved: null, save: true }));
+
+test("edits paused by a conflict are left, still paused, and not saved", () =>
+  expect(leaving({ latest: snap("mine"), conflict: true }))
+    .toEqual({ unsaved: { edits: snap("mine"), base: snap("disk"), conflict: true }, save: false }));
+
+test("a read-only editor, or one whose document is gone, leaves nothing", () =>
+  expect(leaving({ latest: snap("mine"), editable: false })).toEqual({ unsaved: null, save: false }));

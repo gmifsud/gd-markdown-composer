@@ -1,6 +1,7 @@
 import { defaultFilter } from "cmdk";
 import { baseName, dirName } from "@/lib/fs-api";
 import { dbUri, fileUri, parseUri } from "@/lib/workspace";
+import { paneShortcut } from "@/lib/pane-input";
 
 /**
  * Pure logic behind the palette: which mode the typed prefix selects, which
@@ -29,6 +30,8 @@ export function parsePaletteQuery(input: string): PaletteQuery {
 
 export interface KeyLike {
   key: string;
+  /** The physical key, where known. */
+  code?: string;
   ctrlKey: boolean;
   metaKey: boolean;
   shiftKey: boolean;
@@ -47,13 +50,14 @@ export function paletteKeyFor(e: KeyLike): "files" | "commands" | null {
 
 /**
  * Keys the older window-level shortcuts handle (find, replace, find next,
- * search in folders). Inside the palette they are swallowed, so they don't
- * open a panel behind the dialog.
+ * search in folders) and the pane shortcuts (Mod+1–4, Mod+\). Inside the
+ * palette they are swallowed, so they don't open a panel or rearrange the
+ * panes behind the dialog.
  */
 export function swallowedInPalette(e: KeyLike): boolean {
   const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
   const k = e.key.toLowerCase();
-  return (mod && (k === "f" || (k === "h" && !e.shiftKey))) || e.key === "F3";
+  return (mod && (k === "f" || (k === "h" && !e.shiftKey))) || e.key === "F3" || paneShortcut(e) !== null;
 }
 
 /**

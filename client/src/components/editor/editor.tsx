@@ -30,8 +30,10 @@ import { useIsMobile } from "@/hooks/use-mobile";
 import { useToast } from "@/hooks/use-toast";
 import { useWorkspace, useWorkspaceActions, type EditorMode } from "@/lib/workspace";
 import { resumeUnsaved, tabState, takeEditorFocus } from "@/lib/tab-state";
-import { clearActiveEditor, publishActiveEditor, registerRevealHandler } from "@/lib/active-editor";
+import { clearActiveEditor, publishActiveEditor, registerEditorFocus, registerRevealHandler } from "@/lib/active-editor";
 import { useRegisterCommands } from "@/lib/commands";
+import { usePane } from "@/components/layout/pane-context";
+import { clearFocusedSave, setFocusedSave } from "@/lib/pending-saves";
 import type { FileKind } from "@shared/fs";
 import {
   lineRangeInDoc, needsSourceForReveal, occurrencesBefore, revealHeadingInPreview, revealInEditor, revealTextInPreview,
@@ -126,12 +128,15 @@ function ModeSwitch({ mode, onChange }: { mode: EditorMode; onChange(mode: Edito
 /** Mount with a `key` per document: state is initialised from the source once. */
 export function Editor({ source }: EditorProps) {
   // What this tab remembers while another is shown (lib/tab-state.ts),
-  // including edits that weren't saved when it was left.
+  // including edits that weren't saved when it was left. Read once, here:
+  // ActiveEditor mounts this only after the document's previous editor has
+  // left its edits there (lib/editor-handoff.ts).
   const [saved] = useState(() => tabState(source.uri));
   const [resumed] = useState(() => resumeUnsaved(saved.unsaved, { content: source.content, title: source.title }));
   const [content, setContent] = useState(resumed?.edits.content ?? source.content);
   const [title, setTitle] = useState(resumed?.edits.title ?? source.title);
   const isMobile = useIsMobile();
+  const { focused } = usePane();
   const { toast } = useToast();
   const { state: workspace } = useWorkspace();
   const { setTabMode, adoptTabMode, setPreviewFullWidth, setCompact, setFrontMatterOpen } = useWorkspaceActions();
@@ -183,15 +188,26 @@ export function Editor({ source }: EditorProps) {
   // somewhere that should keep it (an explorer row, a dialog).
   useEffect(() => {
     if (!takeEditorFocus(source.uri)) return;
-    const focused = window.document.activeElement;
-    if (!focused || focused === window.document.body || focused.getAttribute("role") === "tab") viewRef.current?.focus();
+    const active = window.document.activeElement;
+    if (!active || active === window.document.body || active.getAttribute("role") === "tab") viewRef.current?.focus();
   }, [source.uri]);
+  // The pane puts the caret here when an action focuses it (pane-focus.ts).
+  useEffect(() => registerEditorFocus(source.uri, () => {
+    const view = viewRef.current;
+    if (!view) return false;
+    view.focus();
+    return true;
+  }), [source.uri]);
 
-  // Share the live text with the Outline panel.
+  // Share the live text with the Outline panel. Only the focused pane's editor
+  // does; one that loses focus withdraws its publication.
   useEffect(() => {
-    publishActiveEditor({ uri: source.uri, fileType: source.fileType, title, content });
-  }, [source.uri, source.fileType, title, content]);
-  useEffect(() => () => clearActiveEditor(source.uri), [source.uri]);
+    if (focused) publishActiveEditor({ uri: source.uri, fileType: source.fileType, title, content });
+  }, [focused, source.uri, source.fileType, title, content]);
+  useEffect(() => {
+    if (!focused) return;
+    return () => clearActiveEditor(source.uri);
+  }, [focused, source.uri]);
 
   // Jumps from the Outline and search results: select the line in the source
   // (when shown) and scroll the preview to the heading or matching text.
@@ -304,10 +320,12 @@ export function Editor({ source }: EditorProps) {
     }
   };
 
-  const findKeys = useRef({ openFind, stepFind, hasQuery: false });
-  findKeys.current = { openFind, stepFind, hasQuery: !!find.query };
+  const findKeys = useRef({ openFind, stepFind, hasQuery: false, focused });
+  findKeys.current = { openFind, stepFind, hasQuery: !!find.query, focused };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // Only the focused pane's editor reacts to the window-wide shortcuts.
+      if (!findKeys.current.focused) return;
       // The find box handles its own keys (Enter, F3) and marks them handled.
       if (e.defaultPrevented) return;
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
@@ -326,6 +344,13 @@ export function Editor({ source }: EditorProps) {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  // Losing focus closes the find bar and removes this editor's preview highlights.
+  useEffect(() => {
+    if (focused) return;
+    setFind(f => (f.open ? { ...f, open: false } : f));
+    clearPreviewPaint();
+  }, [focused]);
+
   // Scroll the source to the current match (without taking focus from the find box).
   useEffect(() => {
     if (!find.open || !sourceShown) return;
@@ -337,6 +362,8 @@ export function Editor({ source }: EditorProps) {
 
   // Highlight matches in the preview; in preview-only layout, step through them there.
   useEffect(() => {
+    // Highlights are page-wide: an unfocused pane must not paint or clear them.
+    if (!focused) return;
     const container = previewScrollRef.current;
     if (!find.open || !container) {
       clearPreviewPaint();
@@ -360,7 +387,10 @@ export function Editor({ source }: EditorProps) {
       if (rect.top < box.top || rect.bottom > box.bottom) container.scrollTop += rect.top - box.top - box.height / 3;
     }
   });
-  useEffect(() => () => clearPreviewPaint(), []);
+  useEffect(() => {
+    if (!focused) return;
+    return () => clearPreviewPaint();
+  }, [focused]);
 
   const unlock = () => {
     setLocked(false);
@@ -378,7 +408,10 @@ export function Editor({ source }: EditorProps) {
     { content, title },
     { content: source.content, title: source.title },
     source.save ?? noopSave,
-    { enabled: !readOnly, initialConflict: resumed?.conflict, keep: saved },
+    // `keep: saved` also holds the document while this editor is mounted, so
+    // another editor for it (the tab moved to another pane) waits until these
+    // edits are left with the tab and saved (lib/editor-handoff.ts).
+    { enabled: !readOnly, initialConflict: resumed?.conflict, keep: saved, uri: source.uri },
   );
 
   // Previews, diagrams and validation render from a deferred copy of the text:
@@ -503,7 +536,14 @@ export function Editor({ source }: EditorProps) {
   };
   const live = useRef(liveNow);
   live.current = liveNow;
-  useRegisterCommands([
+  // The focused pane owns Ctrl+S: the app-level handler saves through it.
+  useEffect(() => {
+    if (!focused) return;
+    const save = () => live.current.flush();
+    setFocusedSave(save);
+    return () => clearFocusedSave(save);
+  }, [focused]);
+  const commands = [
     { id: "file.save", title: "Save", category: "File", keys: "Mod+S", when: () => !live.current.readOnly, run: () => void live.current.flush() },
     ...LAYOUT_COMMANDS.map(m => ({
       id: m.id,
@@ -557,7 +597,9 @@ export function Editor({ source }: EditorProps) {
       id: "format.tables", title: "Format Tables", category: "Format",
       when: () => live.current.isMarkdown && !live.current.readOnly, run: () => live.current.lineUpTables(),
     },
-  ], [source.uri]);
+  ];
+  // Only the focused pane registers: command ids are global, so two editors would replace each other.
+  useRegisterCommands(focused ? commands : [], [source.uri, focused]);
 
   const structuredPreview = (
     <div className={`font-mono text-[13px] leading-relaxed whitespace-pre-wrap break-words ${

@@ -1,20 +1,25 @@
 import {
-  createContext, useContext, useEffect, useMemo, useReducer, useRef, type ReactNode,
+  createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState, type ReactNode,
 } from "react";
 import { useLocation, useRoute, useSearch } from "wouter";
-import { isInside } from "@/lib/fs-api";
+import { isInside, useFsStatus } from "@/lib/fs-api";
 import { normalizeRecent, pruneRecent, pushRecent, retargetRecent } from "@/lib/recent";
 import { createDebouncedSave } from "@/lib/debounced-save";
 import {
   cancelEditorFocus, keepTabModes, keepTabStates, moveTabMode, moveTabState, normalizeTabModes, requestEditorFocus,
   withTabMode, type TabModes,
 } from "@/lib/tab-state";
+import {
+  allTabs, closePane, closeTabs, focus, focusedPane, joinAll, moveTab, normalizePanes, openIn, paneOrder,
+  retarget as retargetPane, setSizes, singlePane, type Edge, type PaneId, type PaneState,
+} from "@/lib/panes";
 
 /**
- * Workspace state: open folders, open tabs, pins, explorer expansion and
- * sidebar layout. Saved to localStorage. The active tab is not stored here:
- * it comes from the URL (/d/:id for database documents, /f?path=… for files)
- * so back/forward and deep links keep working.
+ * Workspace state: open folders, panes and their tabs, pins, explorer
+ * expansion and sidebar layout. Saved to localStorage. The panes are the
+ * source of truth for what is shown; the URL (/d/:id for database documents,
+ * /f?path=… for files) mirrors the focused pane's active tab, so back/forward
+ * and deep links keep working (see WorkspaceProvider).
  */
 
 // ── Tab URIs ─────────────────────────────────────────────────────────────────
@@ -45,7 +50,7 @@ export function hrefFor(uri: string): string {
   return ref.kind === "db" ? `/d/${ref.id}` : `/f?path=${encodeURIComponent(ref.path)}`;
 }
 
-/** The tab shown in the editor, derived from the URL. */
+/** The document the URL shows. The workspace follows it when it changes from outside (links, back/forward). */
 export function useActiveUri(): string | null {
   const [isDoc, docParams] = useRoute("/d/:id");
   const [isFile] = useRoute("/f");
@@ -83,6 +88,9 @@ export interface FolderGroup {
 export interface WorkspaceState {
   folders: string[];
   groups: FolderGroup[];
+  /** The panes, their tabs and active tabs, the split layout and the focused pane (see lib/panes.ts). */
+  paneState: PaneState;
+  /** Every open tab, pane by pane: always `allTabs(paneState)` (set together by `withPanes`). */
   openTabs: string[];
   pinned: string[];
   /** Recently opened tab URIs, most recent first (capped; see lib/recent.ts). */
@@ -115,6 +123,7 @@ const PERSIST_DELAY_MS = 400;
 const initialState: WorkspaceState = {
   folders: [],
   groups: [],
+  paneState: singlePane([], null),
   openTabs: [],
   pinned: [],
   recent: [],
@@ -129,31 +138,68 @@ const initialState: WorkspaceState = {
   compact: false,
 };
 
-function loadState(): WorkspaceState {
+const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+
+/**
+ * A saved workspace (the JSON stored under `mdc.workspace.v1`) as a usable
+ * state. One saved before panes, with only `openTabs`, becomes one pane
+ * holding those tabs and showing the most recently opened of them.
+ */
+export function parseStoredWorkspace(json: string | null): WorkspaceState {
+  if (!json) return initialState;
   try {
-    const stored = localStorage.getItem(STORAGE_KEY);
-    if (stored) {
-      const parsed = JSON.parse(stored) as Partial<WorkspaceState>;
-      return {
-        ...initialState,
-        ...parsed,
-        recent: normalizeRecent(parsed.recent, isTabUri),
-        tabModes: normalizeTabModes(parsed.tabModes, parsed.openTabs ?? []),
-        sidebar: { ...initialState.sidebar, ...parsed.sidebar },
-        explorer: { ...initialState.explorer, ...parsed.explorer },
-      };
-    }
-    // First run after the open-tabs change: keep previously pinned documents open.
-    const pinnedIds: number[] = JSON.parse(localStorage.getItem("pinnedTabIds") ?? "[]");
-    const pinned = pinnedIds.map(dbUri);
-    return { ...initialState, pinned, openTabs: pinned };
+    const parsed: unknown = JSON.parse(json);
+    if (!isRecord(parsed)) return initialState;
+    const saved = parsed as Partial<WorkspaceState>;
+    const recent = normalizeRecent(saved.recent, isTabUri);
+    const legacyTabs = Array.isArray(saved.openTabs) ? saved.openTabs.filter((u): u is string => typeof u === "string") : [];
+    const legacy = singlePane(legacyTabs, recent.find(u => legacyTabs.includes(u)) ?? legacyTabs[0] ?? null);
+    const paneState = normalizePanes(parsed.paneState ?? legacy, legacyTabs);
+    const openTabs = allTabs(paneState);
+    return {
+      ...initialState,
+      ...saved,
+      paneState,
+      openTabs,
+      recent,
+      tabModes: normalizeTabModes(saved.tabModes, openTabs),
+      sidebar: { ...initialState.sidebar, ...saved.sidebar },
+      explorer: { ...initialState.explorer, ...saved.explorer },
+    };
   } catch {
     return initialState;
   }
 }
 
-type Action =
-  | { type: "open"; uri: string; after: string | null }
+function loadState(): WorkspaceState {
+  try {
+    const stored = localStorage.getItem(STORAGE_KEY);
+    if (stored) return parseStoredWorkspace(stored);
+    // First run after the open-tabs change: keep previously pinned documents open.
+    const pinnedIds: number[] = JSON.parse(localStorage.getItem("pinnedTabIds") ?? "[]");
+    const pinned = pinnedIds.map(dbUri);
+    return withPanes({ ...initialState, pinned }, singlePane(pinned, pinned[0] ?? null));
+  } catch {
+    return initialState;
+  }
+}
+
+/** The state with new panes, and `openTabs` to match. The same state if the panes didn't change. */
+function withPanes(state: WorkspaceState, paneState: PaneState): WorkspaceState {
+  return paneState === state.paneState ? state : { ...state, paneState, openTabs: allTabs(paneState) };
+}
+
+/** The document the focused pane shows: what the editor, the Outline and the URL follow. */
+export const focusedUri = (state: WorkspaceState): string | null => focusedPane(state.paneState).active;
+
+/** A tab of a file inside an explorer group whose tabs are hidden. */
+function isHiddenTab(state: WorkspaceState, uri: string, caseInsensitive: boolean) {
+  const ref = parseUri(uri);
+  return ref?.kind === "file" && !!groupOf(state.groups, ref.path, caseInsensitive)?.hidden;
+}
+
+export type WorkspaceAction =
+  | { type: "open"; uri: string }
   | { type: "close"; uris: string[] }
   | { type: "forgetRecent"; uri: string }
   | { type: "retarget"; from: string; to: string }
@@ -174,7 +220,15 @@ type Action =
   | { type: "updateGroup"; id: string; patch: Partial<Pick<FolderGroup, "name" | "hidden" | "collapsed">> }
   | { type: "deleteGroup"; id: string }
   | { type: "moveGroup"; id: string; delta: -1 | 1 }
-  | { type: "setFolderGroup"; path: string; groupId: string | null };
+  | { type: "setFolderGroup"; path: string; groupId: string | null }
+  | { type: "focusPane"; id: PaneId }
+  | { type: "moveTab"; uri: string; target: PaneId; edge?: Edge }
+  | { type: "split"; direction: "right" | "down" }
+  | { type: "moveTabToNextPane" }
+  /** `caseInsensitive`: how file paths compare, to tell which tabs explorer groups hide. */
+  | { type: "closePane"; id: PaneId; caseInsensitive: boolean }
+  | { type: "joinPanes" }
+  | { type: "setSplitSizes"; path: number[]; sizes: [number, number] };
 
 const clampWidth = (w: number) => Math.round(Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, w)));
 
@@ -189,17 +243,14 @@ function assignFolder(groups: FolderGroup[], path: string, groupId: string | nul
   });
 }
 
-function reducer(state: WorkspaceState, action: Action): WorkspaceState {
+export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction): WorkspaceState {
   switch (action.type) {
     case "open": {
+      // The pane holding it shows it and takes focus; otherwise it opens in the focused pane.
       // Opening an already-open tab still makes it the most recent.
       const recent = pushRecent(state.recent, action.uri);
-      if (state.openTabs.includes(action.uri)) return recent === state.recent ? state : { ...state, recent };
-      // New tabs open to the right of the active one, as in VS Code.
-      const openTabs = [...state.openTabs];
-      const at = action.after ? openTabs.indexOf(action.after) : -1;
-      openTabs.splice(at >= 0 ? at + 1 : openTabs.length, 0, action.uri);
-      return { ...state, openTabs, recent };
+      const next = withPanes(state, openIn(state.paneState, action.uri, state.pinned));
+      return recent === state.recent ? next : { ...next, recent };
     }
     case "forgetRecent": {
       const recent = pruneRecent(state.recent, u => u !== action.uri);
@@ -207,12 +258,11 @@ function reducer(state: WorkspaceState, action: Action): WorkspaceState {
     }
     case "close": {
       const closing = new Set(action.uris);
-      const openTabs = state.openTabs.filter(u => !closing.has(u));
+      const next = withPanes(state, closeTabs(state.paneState, action.uris, state.pinned));
       return {
-        ...state,
-        openTabs,
+        ...next,
         pinned: state.pinned.filter(u => !closing.has(u)),
-        tabModes: keepTabModes(state.tabModes, openTabs),
+        tabModes: keepTabModes(state.tabModes, next.openTabs),
       };
     }
     case "retarget": {
@@ -222,19 +272,24 @@ function reducer(state: WorkspaceState, action: Action): WorkspaceState {
         const mapped = list.map(u => (u === action.from ? action.to : u));
         return mapped.filter((u, i) => mapped.indexOf(u) === i);
       };
-      const openTabs = swap(state.openTabs);
+      const next = withPanes(state, retargetPane(state.paneState, action.from, action.to));
       const pinned = swap(state.pinned);
       const recent = retargetRecent(state.recent, action.from, action.to);
-      return openTabs === state.openTabs && pinned === state.pinned && recent === state.recent
+      return next === state && pinned === state.pinned && recent === state.recent
         ? state
-        : { ...state, openTabs, pinned, recent, tabModes: moveTabMode(state.tabModes, action.from, action.to) };
+        : { ...next, pinned, recent, tabModes: moveTabMode(state.tabModes, action.from, action.to) };
     }
     case "togglePin": {
       const pinned = state.pinned.includes(action.uri)
         ? state.pinned.filter(u => u !== action.uri)
         : [...state.pinned, action.uri];
-      const openTabs = state.openTabs.includes(action.uri) ? state.openTabs : [...state.openTabs, action.uri];
-      return { ...state, pinned, openTabs };
+      // Pinning a document that isn't open adds it to the focused pane, without showing it.
+      let paneState = state.paneState;
+      if (!state.openTabs.includes(action.uri)) {
+        const pane = focusedPane(paneState);
+        paneState = { ...paneState, panes: paneState.panes.map(p => (p === pane ? { ...p, tabs: [...p.tabs, action.uri] } : p)) };
+      }
+      return { ...withPanes(state, paneState), pinned };
     }
     case "addFolders": {
       const added = action.paths.filter(p => !state.folders.includes(p));
@@ -307,11 +362,39 @@ function reducer(state: WorkspaceState, action: Action): WorkspaceState {
       const keep = (u: string) => !u.startsWith("db:") || existing.has(u);
       const recent = pruneRecent(state.recent, keep);
       if (state.openTabs.every(keep) && state.pinned.every(keep) && recent === state.recent) return state;
-      const openTabs = state.openTabs.filter(keep);
+      const next = withPanes(state, closeTabs(state.paneState, state.openTabs.filter(u => !keep(u)), state.pinned));
       return {
-        ...state, openTabs, pinned: state.pinned.filter(keep), recent, tabModes: keepTabModes(state.tabModes, openTabs),
+        ...next, pinned: state.pinned.filter(keep), recent, tabModes: keepTabModes(state.tabModes, next.openTabs),
       };
     }
+    case "focusPane":
+      return withPanes(state, focus(state.paneState, action.id));
+    case "moveTab":
+      return withPanes(state, moveTab(state.paneState, action.uri, action.target, action.edge));
+    case "split": {
+      // The focused pane's active tab moves into a new pane on that side.
+      const { id, active } = focusedPane(state.paneState);
+      if (!active) return state;
+      return withPanes(state, moveTab(state.paneState, active, id, action.direction === "right" ? "right" : "bottom"));
+    }
+    case "moveTabToNextPane": {
+      const { id, active } = focusedPane(state.paneState);
+      const order = paneOrder(state.paneState);
+      if (!active || order.length < 2) return state;
+      const target = order[(order.indexOf(id) + 1) % order.length];
+      return withPanes(state, moveTab(state.paneState, active, target));
+    }
+    case "closePane": {
+      // Pinned tabs, and tabs hidden by explorer groups, move to the sibling pane; the rest close.
+      const keep = (u: string) => state.pinned.includes(u) || isHiddenTab(state, u, action.caseInsensitive);
+      const { state: paneState } = closePane(state.paneState, action.id, keep);
+      const next = withPanes(state, paneState);
+      return next === state ? state : { ...next, tabModes: keepTabModes(state.tabModes, next.openTabs) };
+    }
+    case "joinPanes":
+      return withPanes(state, joinAll(state.paneState));
+    case "setSplitSizes":
+      return withPanes(state, setSizes(state.paneState, action.path, action.sizes));
   }
 }
 
@@ -319,8 +402,9 @@ function reducer(state: WorkspaceState, action: Action): WorkspaceState {
 
 interface WorkspaceContextValue {
   state: WorkspaceState;
+  /** The focused pane's active tab: the document the editor shows. */
   activeUri: string | null;
-  dispatch: (action: Action) => void;
+  dispatch: (action: WorkspaceAction) => void;
 }
 
 export type WorkspaceActions = ReturnType<typeof createActions>;
@@ -333,54 +417,147 @@ const WorkspaceActionsContext = createContext<WorkspaceActions | null>(null);
 const newGroupId = () => `g${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 
 /**
+ * The workspace as actions and the URL effect see it, at event time.
+ *
+ * `state` is every dispatched action applied in order the moment it is
+ * dispatched, and it is never taken from a render. A render can show an older
+ * state: when a promise callback (a delete's onSuccess, a finished file move)
+ * dispatches and navigates, wouter's location renders first, at a higher
+ * priority than the reducer update. Copying that render's state back would
+ * undo actions that already ran.
+ *
+ * `urlUri` is the document the address bar shows. Actions set it when they
+ * navigate. A render sets it only when the URL it saw moved since the last
+ * render (a navigation from outside), so a render can't undo an action's
+ * navigation either.
+ */
+export interface LiveWorkspace {
+  state: WorkspaceState;
+  urlUri: string | null;
+  /** Applies an action to `state`. The caller dispatches it to React as well. */
+  apply(action: WorkspaceAction): WorkspaceState;
+  /** A render saw `urlUri` in the address bar. */
+  rendered(urlUri: string | null): void;
+}
+
+export function createLiveWorkspace(state: WorkspaceState, urlUri: string | null): LiveWorkspace {
+  let lastRenderedUrl = urlUri;
+  const live: LiveWorkspace = {
+    state,
+    urlUri,
+    apply(action) {
+      live.state = workspaceReducer(live.state, action);
+      return live.state;
+    },
+    rendered(url) {
+      if (url === lastRenderedUrl) return;
+      lastRenderedUrl = url;
+      live.urlUri = url;
+    },
+  };
+  return live;
+}
+
+/** What the URL effect does: nothing, open the URL's document, or show the focused document in the URL. */
+export type UrlSync = { kind: "none" } | { kind: "open"; uri: string } | { kind: "show"; uri: string | null };
+
+/**
+ * The URL effect's decision. `state` is the live state, `urlUri` the URL the
+ * render saw, and `urlChanged` whether that URL moved since the effect last ran.
+ * - The URL changed to a document the focused pane doesn't show (a link,
+ *   back/forward, a deep link): open it.
+ * - Otherwise, if they differ ("/" at start-up, or the state moved on without
+ *   an action): point the URL at the focused pane's document, replacing the entry.
+ */
+export function urlSync(state: WorkspaceState, urlUri: string | null, urlChanged: boolean): UrlSync {
+  const focused = focusedUri(state);
+  if (urlUri === focused) return { kind: "none" };
+  if (urlChanged && urlUri) return { kind: "open", uri: urlUri };
+  return { kind: "show", uri: focused };
+}
+
+/** What the actions read and update at event time. */
+interface Live extends LiveWorkspace {
+  /** How file paths compare on the server (for hidden explorer groups). */
+  caseInsensitive: boolean;
+  navigate(to: string, options?: { replace?: boolean }): void;
+}
+
+/**
  * `current` is read when an action runs (event time), never during render,
  * so the actions object can stay the same for the provider's lifetime.
+ *
+ * `dispatch` applies each action to `current.state` as it is dispatched (see
+ * LiveWorkspace), so several actions in one event build on each other. Each
+ * action navigates to match its result in the same event, so the URL effect
+ * in the provider finds nothing to do. Opening a document pushes a history
+ * entry; everything else replaces it.
  */
-function createActions(
-  dispatch: (action: Action) => void,
-  current: {
-    readonly state: WorkspaceState;
-    activeUri: string | null;
-    navigate(to: string, options?: { replace?: boolean }): void;
-  },
-) {
+function createActions(dispatch: (action: WorkspaceAction) => void, current: Live) {
+  /** Dispatches `action` and returns the live state after it. */
+  const run = (action: WorkspaceAction) => {
+    dispatch(action);
+    return current.state;
+  };
+  /** Points the URL at `uri` ("/" for none), unless it already shows it. */
+  const go = (uri: string | null, replace: boolean) => {
+    if (uri === current.urlUri) return;
+    current.navigate(uri ? hrefFor(uri) : "/", { replace });
+    current.urlUri = uri;
+  };
+  /**
+   * A change that isn't a navigation: when it changes the focused pane's
+   * document, the URL follows without adding a history entry. Otherwise the
+   * URL is left alone, so a navigation still on its way isn't undone.
+   */
+  const change = (action: WorkspaceAction) => {
+    const before = focusedUri(current.state);
+    const after = focusedUri(run(action));
+    if (after !== before) go(after, true);
+  };
+
   return {
+    /** Shows a document: in the pane that holds it, else in the focused pane. */
     open(uri: string) {
       // Switching to a tab puts the caret back in its editor.
-      if (uri === current.activeUri) cancelEditorFocus();
+      if (uri === focusedUri(current.state)) cancelEditorFocus();
       else requestEditorFocus(uri);
-      dispatch({ type: "open", uri, after: current.activeUri });
-      current.navigate(hrefFor(uri));
-      // The URL now shows `uri`; record that before the next render does, so
-      // several opens in a row each land after the previous one, in order.
-      current.activeUri = uri;
+      run({ type: "open", uri });
+      go(uri, false);
     },
-    /** Closes tabs; if the active one closes, moves to its nearest open neighbour. */
+    /** Closes tabs wherever they are; a pane whose active tab closes shows its nearest neighbour. */
     close(uris: string[]) {
       if (uris.length === 0) return;
       cancelEditorFocus();
-      const closing = new Set(uris);
-      const { activeUri, state } = current;
-      if (activeUri && closing.has(activeUri)) {
-        const tabs = orderedTabs(state);
-        const index = tabs.indexOf(activeUri);
-        const remaining = (list: string[]) => list.find(u => !closing.has(u));
-        const next = remaining(tabs.slice(index + 1)) ?? remaining(tabs.slice(0, index).reverse());
-        current.navigate(next ? hrefFor(next) : "/");
-      }
-      dispatch({ type: "close", uris });
+      change({ type: "close", uris });
     },
     /** A file moved on disk: its tab (and pin) follow it, and the editor reopens it at the new path. */
     retarget(from: string, to: string) {
       moveTabState(from, to);
-      dispatch({ type: "retarget", from, to });
-      // Moves finish asynchronously; `current` holds the tab that is active now, not when the move began.
-      if (current.activeUri === from) {
-        current.navigate(hrefFor(to), { replace: true });
-        current.activeUri = to;
-      }
+      // Moves finish asynchronously; `current` holds the state as it is now, not when the move began.
+      change({ type: "retarget", from, to });
     },
-    togglePin: (uri: string) => dispatch({ type: "togglePin", uri }),
+    togglePin: (uri: string) => change({ type: "togglePin", uri }),
+    /** Focuses a pane; the URL then shows its active tab. */
+    focusPane: (id: PaneId) => change({ type: "focusPane", id }),
+    /** Focuses the pane at `index` in reading order (left to right, then top to bottom). */
+    focusPaneAt(index: number) {
+      const id = paneOrder(current.state.paneState)[index];
+      if (id) change({ type: "focusPane", id });
+    },
+    /** Moves a tab into another pane, or with `edge` into a new pane split off that side of it. */
+    moveTab: (uri: string, target: PaneId, edge?: Edge) => change({ type: "moveTab", uri, target, edge }),
+    /** Moves the focused pane's active tab into a new pane to its right or below it. */
+    split: (direction: "right" | "down") => change({ type: "split", direction }),
+    moveTabToNextPane: () => change({ type: "moveTabToNextPane" }),
+    /** Closes a pane. Its pinned tabs, and tabs hidden by explorer groups, move to the sibling pane. */
+    closePane(id: PaneId) {
+      cancelEditorFocus();
+      change({ type: "closePane", id, caseInsensitive: current.caseInsensitive });
+    },
+    /** Every tab back into one pane. */
+    joinPanes: () => change({ type: "joinPanes" }),
+    setSplitSizes: (path: number[], sizes: [number, number]) => change({ type: "setSplitSizes", path, sizes }),
     /** Drops a uri from the recently opened list (its file or document is gone). */
     forgetRecent: (uri: string) => dispatch({ type: "forgetRecent", uri }),
     addFolders: (paths: string[]) => dispatch({ type: "addFolders", paths }),
@@ -388,7 +565,7 @@ function createActions(
     setExpanded: (path: string, expanded: boolean) => dispatch({ type: "setExpanded", path, expanded }),
     expandMany: (paths: string[]) => dispatch({ type: "expandMany", paths }),
     setSidebar: (patch: Partial<WorkspaceState["sidebar"]>) => dispatch({ type: "sidebar", patch }),
-    pruneDb: (existingIds: number[]) => dispatch({ type: "pruneDb", existingIds }),
+    pruneDb: (existingIds: number[]) => change({ type: "pruneDb", existingIds }),
     /** Changes one tab's layout; it also becomes the layout of newly opened tabs (diagrams keep their own). */
     setTabMode: (uri: string, mode: EditorMode, diagram: boolean) => dispatch({ type: "tabMode", uri, mode, diagram }),
     /** Gives a tab shown for the first time its own layout, so later choices in other tabs don't change it. */
@@ -415,24 +592,33 @@ function createActions(
 }
 
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
-  const [state, dispatch] = useReducer(reducer, undefined, loadState);
-  const activeUri = useActiveUri();
+  const [state, dispatch] = useReducer(workspaceReducer, undefined, loadState);
+  const urlUri = useActiveUri();
+  const activeUri = focusedUri(state);
   const [, setLocation] = useLocation();
+  const { data: fsStatus } = useFsStatus();
 
-  const current = useRef({ state, activeUri, navigate: setLocation });
-  current.current.state = state;
-  current.current.activeUri = activeUri;
-  current.current.navigate = setLocation;
+  // The live workspace (see LiveWorkspace). Its state is never copied from a
+  // render; every dispatch, here or in the actions, goes through `apply`.
+  const [current] = useState<Live>(() =>
+    Object.assign(createLiveWorkspace(state, urlUri), { caseInsensitive: true, navigate: setLocation }));
+  current.rendered(urlUri);
+  current.caseInsensitive = fsStatus?.caseInsensitive ?? true;
+  current.navigate = setLocation;
+  const liveDispatch = useCallback((action: WorkspaceAction) => {
+    current.apply(action);
+    dispatch(action);
+  }, [current]);
 
   // Saved after a short quiet period rather than on every change (each tab
   // switch updates `recent`), and at once when the page is hidden or closed.
   const persist = useMemo(() => createDebouncedSave(() => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(current.current.state));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(current.state));
     } catch {
       // Storage unavailable: the workspace still works for this session.
     }
-  }, PERSIST_DELAY_MS), []);
+  }, PERSIST_DELAY_MS), [current]);
   useEffect(() => persist.schedule(), [state, persist]);
   useEffect(() => {
     const flushIfHidden = () => { if (document.visibilityState === "hidden") persist.flush(); };
@@ -447,19 +633,28 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     };
   }, [persist]);
 
-  // Whatever the URL shows is an open tab (links, back/forward, explorer clicks).
-  useEffect(() => {
-    if (activeUri) dispatch({ type: "open", uri: activeUri, after: null });
-  }, [activeUri]);
+  const actions = useMemo(() => createActions(liveDispatch, current), [liveDispatch, current]);
 
-  // Closed tabs forget their editor state. The active tab counts as open even
-  // before the effect above has added it to the list.
+  // The URL mirrors the focused pane's active tab. Actions keep the two in
+  // step themselves; this covers navigations from outside and start-up (see
+  // `urlSync`). It reads the live state, so a render that shows an older
+  // state can't make it reopen a document an action has just closed.
+  const seenUrl = useRef<string | null | undefined>(undefined);
   useEffect(() => {
-    keepTabStates(activeUri ? [...state.openTabs, activeUri] : state.openTabs);
-  }, [state.openTabs, activeUri]);
+    const urlChanged = seenUrl.current !== urlUri;
+    seenUrl.current = urlUri;
+    const sync = urlSync(current.state, urlUri, urlChanged);
+    if (sync.kind === "open") liveDispatch({ type: "open", uri: sync.uri });
+    else if (sync.kind === "show") {
+      current.navigate(sync.uri ? hrefFor(sync.uri) : "/", { replace: true });
+      current.urlUri = sync.uri;
+    }
+  }, [urlUri, activeUri, current, liveDispatch]);
 
-  const actions = useMemo(() => createActions(dispatch, current.current), []);
-  const value = useMemo(() => ({ state, activeUri, dispatch }), [state, activeUri]);
+  // Closed tabs forget their editor state.
+  useEffect(() => keepTabStates(state.openTabs), [state.openTabs]);
+
+  const value = useMemo(() => ({ state, activeUri, dispatch: liveDispatch }), [state, activeUri, liveDispatch]);
   return (
     <WorkspaceActionsContext.Provider value={actions}>
       <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>
@@ -478,13 +673,6 @@ export function useWorkspaceActions() {
   const ctx = useContext(WorkspaceActionsContext);
   if (!ctx) throw new Error("useWorkspaceActions must be used inside WorkspaceProvider");
   return ctx;
-}
-
-/** Tabs in display order: pinned first, then the rest. */
-export function orderedTabs(state: WorkspaceState) {
-  const pinned = state.openTabs.filter(u => state.pinned.includes(u));
-  const rest = state.openTabs.filter(u => !state.pinned.includes(u));
-  return [...pinned, ...rest];
 }
 
 // ── Groups ───────────────────────────────────────────────────────────────────

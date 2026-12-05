@@ -28,7 +28,8 @@ type RevealHandler = (target: RevealTarget) => void;
 
 let active: ActiveEditorInfo | null = null;
 const listeners = new Set<() => void>();
-let handler: { uri: string; reveal: RevealHandler } | null = null;
+// One handler per document, so a jump reaches that document's editor in whichever pane shows it.
+const handlers = new Map<string, RevealHandler>();
 const pending = new Map<string, RevealTarget>();
 
 function emit() {
@@ -61,7 +62,7 @@ export function useActiveEditor() {
 
 /** The mounted editor registers how to scroll/select; returns an unregister function. */
 export function registerRevealHandler(uri: string, reveal: RevealHandler) {
-  handler = { uri, reveal };
+  handlers.set(uri, reveal);
   const queued = pending.get(uri);
   if (queued) {
     pending.delete(uri);
@@ -69,12 +70,36 @@ export function registerRevealHandler(uri: string, reveal: RevealHandler) {
     setTimeout(() => reveal(queued), 30);
   }
   return () => {
-    if (handler?.uri === uri) handler = null;
+    // Only our own registration: a later one for the same document stays.
+    if (handlers.get(uri) === reveal) handlers.delete(uri);
   };
 }
 
 /** Jumps to a place in a document; if it isn't open yet, it happens when its editor mounts. */
 export function requestReveal(uri: string, target: RevealTarget) {
-  if (handler?.uri === uri) handler.reveal(target);
+  const reveal = handlers.get(uri);
+  if (reveal) reveal(target);
   else pending.set(uri, target);
+}
+
+// One per document, like the reveal handlers: puts the caret in that document's
+// source editor, wherever it is shown. Returns false when no source is shown.
+const focusers = new Map<string, () => boolean>();
+
+/** The mounted editor registers how to take focus; returns an unregister function. */
+export function registerEditorFocus(uri: string, focus: () => boolean) {
+  focusers.set(uri, focus);
+  return () => {
+    if (focusers.get(uri) === focus) focusers.delete(uri);
+  };
+}
+
+/**
+ * Puts the caret in `uri`'s editor: "focused", "no-source" when its editor
+ * shows no source (preview only), or "not-mounted" when no editor shows it yet.
+ */
+export function focusEditor(uri: string): "focused" | "no-source" | "not-mounted" {
+  const focus = focusers.get(uri);
+  if (!focus) return "not-mounted";
+  return focus() ? "focused" : "no-source";
 }

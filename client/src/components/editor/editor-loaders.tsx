@@ -12,7 +12,8 @@ import { dbUri, useWorkspaceActions } from "@/lib/workspace";
 import { isUnlocked, markUnlocked } from "@/lib/unlocked-files";
 import { fileKindOf, opensEditable, type FsReadResponse } from "@shared/fs";
 
-function Loading({ label }: { label: string }) {
+/** The editor area's loading placeholder (also shown while a document passes from one editor to the next). */
+export function EditorLoading({ label }: { label: string }) {
   return (
     <div className="flex-1 flex flex-col items-center justify-center space-y-4">
       <Loader2 className="w-8 h-8 animate-spin text-gray-300" />
@@ -57,7 +58,7 @@ class EditorLoadBoundary extends Component<{ children: ReactNode }, { error: Err
 function Editor({ source }: { source: EditorSource }) {
   return (
     <EditorLoadBoundary>
-      <Suspense fallback={<Loading label="Loading editor..." />}>
+      <Suspense fallback={<EditorLoading label="Loading editor..." />}>
         <LazyEditor source={source} />
       </Suspense>
     </EditorLoadBoundary>
@@ -106,7 +107,7 @@ export function DocumentEditor({ id }: { id: number }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [doc?.id]);
 
-  if (isLoading) return <Loading label="Loading document..." />;
+  if (isLoading) return <EditorLoading label="Loading document..." />;
   if (!source) {
     return (
       <Message icon={<FileText className="w-8 h-8" />} title="Document Not Found">
@@ -176,7 +177,7 @@ function TextFileEditor({ path, uri }: { path: string; uri: string }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [path, data !== undefined]);
 
-  if (isLoading) return <Loading label="Opening file..." />;
+  if (isLoading) return <EditorLoading label="Opening file..." />;
 
   if (error || !data) {
     return (

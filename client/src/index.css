@@ -188,3 +188,11 @@
 ::highlight(mdc-find-current) {
   background-color: rgba(249, 115, 22, 0.65);
 }
+
+/* Panes: while a splitter between panes is dragged, the panes ignore the
+   pointer. The panes sit over the splitters' layout (pane-layout.tsx), so the
+   panel library's own drag-time pointer-events:none doesn't reach them, and an
+   HTML preview (an iframe) would otherwise swallow the drag and freeze it. */
+[data-pane-host]:has([data-testid="pane-split-handle"][data-resize-handle-state="drag"]) > [data-pane-frame] {
+  pointer-events: none;
+}

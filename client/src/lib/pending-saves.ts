@@ -1,11 +1,15 @@
 /**
  * Registry of editors with unsaved changes, so edits can be flushed when the
- * user presses Ctrl/Cmd+S, hides or reloads the page, or closes the desktop
+ * user presses Ctrl/Cmd+S (focused pane only), hides or reloads the page, or closes the desktop
  * window (electron/main.cjs calls window.__flushPendingSaves before closing).
  */
 
 export interface PendingSaveSource {
+  /** The tab URI of the document it saves, so one document can be flushed wherever it is shown. */
+  uri?: string;
   isDirty(): boolean;
+  /** True while a "changed on disk" conflict pauses autosave; its Overwrite decision belongs to the pane showing it. */
+  isPaused(): boolean;
   /** Saves now (queued behind any save in progress). Resolves `false` on failure. */
   flush(): Promise<boolean>;
   /**
@@ -31,12 +35,47 @@ export function hasPendingSaves(): boolean {
   return false;
 }
 
-/** Flushes every dirty editor. Resolves `true` when all of them saved. */
-export async function flushAllPendingSaves(): Promise<boolean> {
+/**
+ * Flushes every dirty editor. Resolves `true` when all of them saved.
+ * `skipPaused` leaves out editors whose autosave a conflict has paused (Save All).
+ */
+export async function flushAllPendingSaves(options: { skipPaused?: boolean } = {}): Promise<boolean> {
   const results = await Promise.all(
-    Array.from(sources).map(source => (source.isDirty() ? source.flush() : Promise.resolve(true))),
+    Array.from(sources).map(source => (
+      source.isDirty() && !(options.skipPaused && source.isPaused()) ? source.flush() : Promise.resolve(true)
+    )),
   );
   return results.every(Boolean);
+}
+
+/**
+ * Saves one document's edits, in whichever pane its editor is (focused or
+ * not), and resolves when they and any save already on its way have landed:
+ * `true` when all of them saved, or when no editor holds the document.
+ * A document paused by a conflict resolves `false` (its editor shows why).
+ */
+export async function flushPendingSave(uri: string): Promise<boolean> {
+  const results = await Promise.all(
+    Array.from(sources).filter(source => source.uri === uri).map(source => source.flush()),
+  );
+  return results.every(Boolean);
+}
+
+let focusedSave:(() => Promise<boolean>) | null = null;
+
+/** Registers (or clears, with `null`) the save for the focused pane's document. */
+export function setFocusedSave(save: (() => Promise<boolean>) | null) {
+  focusedSave = save;
+}
+
+/** Clears the focused save, but only when it is still `save`: another pane may have registered its own meanwhile. */
+export function clearFocusedSave(save: () => Promise<boolean>) {
+  if (focusedSave === save) focusedSave = null;
+}
+
+/** Saves the focused pane's document; resolves `true` when there is none. */
+export function saveFocused(): Promise<boolean> {
+  return focusedSave ? focusedSave() : Promise.resolve(true);
 }
 
 /** Starts keepalive saves for every dirty editor. Returns `false` if any edits could not be sent. */
@@ -71,7 +110,7 @@ export function installPendingSaveHooks() {
     if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "s") {
       // Never show the browser's "Save page as" dialog.
       e.preventDefault();
-      void flushAllPendingSaves();
+      void saveFocused();
     }
   });
 

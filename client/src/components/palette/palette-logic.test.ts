@@ -83,10 +83,17 @@ test("keys swallowed inside the palette", () => {
   expect(swallowedInPalette(key("h", { metaKey: true }))).toBe(true);
   expect(swallowedInPalette(key("F3"))).toBe(true);
   expect(swallowedInPalette(key("F3", { shiftKey: true }))).toBe(true);
-  // Typing, Ctrl+S (save) and the palette's own keys pass through.
+  // The pane shortcuts would focus or split a pane behind the dialog.
+  expect(swallowedInPalette(key("1", { ctrlKey: true, code: "Digit1" }))).toBe(true);
+  expect(swallowedInPalette(key("4", { metaKey: true, code: "Digit4" }))).toBe(true);
+  expect(swallowedInPalette(key("\\", { ctrlKey: true, code: "Backslash" }))).toBe(true);
+  // Typing, Ctrl+S (save), the palette's own keys and Ctrl+5 (no pane 5) pass through.
   expect(swallowedInPalette(key("f"))).toBe(false);
   expect(swallowedInPalette(key("s", { ctrlKey: true }))).toBe(false);
   expect(swallowedInPalette(key("p", { ctrlKey: true }))).toBe(false);
+  expect(swallowedInPalette(key("5", { ctrlKey: true, code: "Digit5" }))).toBe(false);
+  expect(swallowedInPalette(key("1"))).toBe(false);
+  expect(swallowedInPalette(key("\\"))).toBe(false);
 });
 
 const row = (id: string, keywords: string[]) => ({ id, keywords });

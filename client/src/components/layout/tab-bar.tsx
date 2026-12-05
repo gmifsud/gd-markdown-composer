@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useRef, type ReactNode } from "react";
-import { useLocation } from "wouter";
+import { useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import {
   Code2, Eye, EyeOff, File, FileJson, FileSpreadsheet, FileText, FileType, Globe, Image as ImageIcon, Layers, LocateFixed,
   Pin, PinOff, Shapes, Trash2, Workflow, X, XSquare,
@@ -17,8 +16,10 @@ import { useDeleteDocument, useDocuments } from "@/hooks/use-documents";
 import { baseName } from "@/lib/fs-api";
 import { useRegisterCommands } from "@/lib/commands";
 import {
-  folderColour, orderedTabs, parseUri, useWorkspace, useWorkspaceActions, type FolderGroup,
+  folderColour, parseUri, useWorkspace, useWorkspaceActions, type FolderGroup,
 } from "@/lib/workspace";
+import { focusedPane, type PaneId } from "@/lib/panes";
+import { TAB_DRAG_TYPE, beginTabDrag, dropTab, endTabDrag, isTabDrag, useTabDragging } from "@/lib/pane-input";
 import { fileKindOf, type FileKind } from "@shared/fs";
 
 interface TabInfo {
@@ -54,18 +55,30 @@ function parentName(path: string) {
   return baseName(parent);
 }
 
-/** One slim row of open tabs; scrolls sideways when it overflows. */
-export function TabBar() {
-  const { state, activeUri } = useWorkspace();
-  const { open, close, togglePin, pruneDb } = useWorkspaceActions();
+const NO_TABS: string[] = [];
+
+/**
+ * One pane's strip of open tabs (pinned first); wraps onto extra lines when
+ * it overflows. Only the focused pane's strip registers the tab commands.
+ */
+export function TabBar({ paneId }: { paneId: PaneId }) {
+  const { state } = useWorkspace();
+  const pane = state.paneState.panes.find(p => p.id === paneId);
+  const paneTabs = pane?.tabs ?? NO_TABS;
+  const activeUri = pane?.active ?? null;
+  const focused = focusedPane(state.paneState).id === paneId;
+  const { open, close, togglePin, pruneDb, moveTab } = useWorkspaceActions();
   const { data: documents } = useDocuments();
   const deleteMutation = useDeleteDocument();
-  const [, setLocation] = useLocation();
   const rootFolderOf = useRootFolderOf();
   const groupOf = useGroupOf();
   const tabsInFolder = useTabsInFolder();
   const scroller = useRef<HTMLDivElement>(null);
   const reveal = useRevealInExplorer();
+  // A dragged tab over this strip: dropping it moves the tab into this pane.
+  const dragging = useTabDragging();
+  const [dragOver, setDragOver] = useState(false);
+  useEffect(() => { if (!dragging) setDragOver(false); }, [dragging]);
 
   // Drop tabs of database documents that no longer exist.
   useEffect(() => {
@@ -74,7 +87,8 @@ export function TabBar() {
   }, [documents]);
 
   const tabs = useMemo<TabInfo[]>(() => {
-    const list = orderedTabs(state).map((uri): TabInfo | null => {
+    const ordered = [...paneTabs.filter(u => state.pinned.includes(u)), ...paneTabs.filter(u => !state.pinned.includes(u))];
+    const list = ordered.map((uri): TabInfo | null => {
       const ref = parseUri(uri);
       if (!ref) return null;
       if (ref.kind === "db") {
@@ -99,7 +113,7 @@ export function TabBar() {
       if (t.path && (counts.get(t.label) ?? 0) > 1) t.detail = parentName(t.path);
     });
     return list;
-  }, [state, documents, rootFolderOf, groupOf]);
+  }, [paneTabs, state.pinned, documents, rootFolderOf, groupOf]);
 
   // Tabs in hidden groups stay open but leave the tab bar. The active tab
   // always shows, so the editor never displays a document without a tab.
@@ -118,11 +132,12 @@ export function TabBar() {
     }
   }, [activeUri, tabs.length]);
 
-  // Palette commands; bulk closes follow the context menu (visible, unpinned tabs).
+  // Palette commands, for the focused pane only; bulk closes follow the
+  // context menu (this pane's visible, unpinned tabs).
   const closableTabs = visibleTabs.filter(t => !state.pinned.includes(t.uri)).map(t => t.uri);
   const otherTabs = closableTabs.filter(u => u !== activeUri);
   const closableKey = closableTabs.join("\n");
-  useRegisterCommands([
+  useRegisterCommands(focused ? [
     { id: "tabs.close", title: "Close Tab", category: "Tabs", when: () => !!activeUri, run: () => activeUri && close([activeUri]) },
     { id: "tabs.closeOthers", title: "Close Other Tabs", category: "Tabs", when: () => otherTabs.length > 0, run: () => close(otherTabs) },
     { id: "tabs.closeAll", title: "Close All Tabs", category: "Tabs", when: () => closableTabs.length > 0, run: () => close(closableTabs) },
@@ -130,9 +145,10 @@ export function TabBar() {
       id: "go.revealActive", title: "Reveal Active File in Explorer", category: "Go",
       when: () => !!activeUri, run: () => activeUri && reveal(activeUri),
     },
-    // `closableKey` stands in for both tab lists.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  ], [activeUri, closableKey, reveal]);
+  ] : [],
+  // `closableKey` stands in for both tab lists.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  [focused, activeUri, closableKey, reveal]);
 
   if (tabs.length === 0) {
     return <div className="h-8 shrink-0 bg-[#f3f3f3] border-b border-gray-200" />;
@@ -142,10 +158,7 @@ export function TabBar() {
     if (tab.dbId === undefined) return;
     if (window.confirm(`Delete "${tab.label}"? You can undo this from the notification that follows.`)) {
       deleteMutation.mutate(tab.dbId, {
-        onSuccess: () => {
-          if (activeUri === tab.uri) setLocation("/");
-          close([tab.uri]);
-        },
+        onSuccess: () => close([tab.uri]),
       });
     }
   };
@@ -157,7 +170,7 @@ export function TabBar() {
     // Bulk closes act on the tabs you can see, never on hidden ones.
     const toTheRight = visibleTabs.slice(index + 1).filter(t => !state.pinned.includes(t.uri)).map(t => t.uri);
     const others = visibleTabs.filter(t => t.uri !== tab.uri && !state.pinned.includes(t.uri)).map(t => t.uri);
-    const inFolder = tab.rootFolder ? tabsInFolder(tab.rootFolder.folder) : [];
+    const inFolder = tab.rootFolder ? tabsInFolder(tab.rootFolder.folder).filter(u => paneTabs.includes(u)) : [];
 
     return (
       <ContextMenu key={tab.uri}>
@@ -174,6 +187,9 @@ export function TabBar() {
             onClick={() => open(tab.uri)}
             onAuxClick={(e) => { if (e.button === 1) { e.preventDefault(); close([tab.uri]); } }}
             onKeyDown={(e) => { if (e.key === "Delete") close([tab.uri]); }}
+            draggable
+            onDragStart={(e) => beginTabDrag(e.dataTransfer, tab.uri)}
+            onDragEnd={endTabDrag}
             data-testid={`tab-${tab.uri}`}
           >
             {active && <span className="absolute inset-x-0 top-0 h-[2px] bg-[#007fd4]" aria-hidden />}
@@ -258,9 +274,37 @@ export function TabBar() {
   const pinnedTabs = visibleTabs.filter(t => state.pinned.includes(t.uri));
   const unpinnedTabs = visibleTabs.filter(t => !state.pinned.includes(t.uri));
 
+  const onDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!isTabDrag(e.dataTransfer.types)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    setDragOver(true);
+  };
+  const onDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    // Moving between the tabs inside the strip isn't leaving it.
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOver(false);
+  };
+  const onDrop = (e: DragEvent<HTMLDivElement>) => {
+    const uri = e.dataTransfer.getData(TAB_DRAG_TYPE);
+    if (!uri) return;
+    e.preventDefault();
+    setDragOver(false);
+    endTabDrag();
+    dropTab(state.paneState, moveTab, uri, paneId);
+  };
+
   return (
     // Capped height: with very many tabs the area scrolls instead of pushing the editor down.
-    <div ref={scroller} className="relative shrink-0 bg-[#f3f3f3] max-h-[30vh] overflow-y-auto" data-testid="tab-bar">
+    <div
+      ref={scroller}
+      className={`relative shrink-0 bg-[#f3f3f3] max-h-[30vh] overflow-y-auto ${
+        dragOver && dragging ? "ring-2 ring-inset ring-[#007fd4]/60" : ""
+      }`}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+      data-testid="tab-bar"
+    >
       {pinnedTabs.length > 0 && (
         <TabRow label="Pinned tabs" className="bg-[#e9eaec]" testId="tab-row-pinned">
           <span className="flex items-center h-8 px-2 shrink-0 text-amber-500 border-b border-gray-200" title="Pinned tabs">

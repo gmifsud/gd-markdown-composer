@@ -83,6 +83,30 @@ export function resumeUnsaved(
   return { edits: unsaved.edits, conflict: unsaved.conflict || !same(unsaved.base, loaded) };
 }
 
+/**
+ * What an editor that is going away leaves with its tab, and whether it saves
+ * first. Edits not yet confirmed saved are left (a save on its way may still
+ * fail) until a save confirms them. Edits paused by a conflict are left and
+ * not saved: they come back, still paused, when the document is shown again.
+ * `save` is also true for a save that is still on its way, so the next editor
+ * for the document waits for it (lib/editor-handoff.ts).
+ */
+export function editsToLeave({ latest, saved, conflict, saving, editable }: {
+  /** The editor's text and title now. */
+  latest: Snapshot;
+  /** The last version confirmed saved. */
+  saved: Snapshot;
+  /** Autosave is paused by a conflict. */
+  conflict: boolean;
+  /** A save is on its way. */
+  saving: boolean;
+  /** False when the editor is read-only or its document no longer exists. */
+  editable: boolean;
+}): { unsaved: UnsavedEdits | null; save: boolean } {
+  const unsaved = editable && !same(latest, saved) ? { edits: { ...latest }, base: saved, conflict } : null;
+  return { unsaved, save: !conflict && (unsaved !== null || saving) };
+}
+
 const states = new Map<string, TabState>();
 
 /**

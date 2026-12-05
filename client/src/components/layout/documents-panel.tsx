@@ -1,5 +1,4 @@
 import { useState } from "react";
-import { useLocation } from "wouter";
 import { FileText, FileJson, Code2, ChevronDown, ChevronRight, Plus, Trash2, Loader2 } from "lucide-react";
 import { useDocuments, useCreateDocument, useDeleteDocument } from "@/hooks/use-documents";
 import { dbUri, useWorkspace, useWorkspaceActions } from "@/lib/workspace";
@@ -19,7 +18,6 @@ export function DocumentsPanel() {
   const deleteMutation = useDeleteDocument();
   const { activeUri } = useWorkspace();
   const { open, close } = useWorkspaceActions();
-  const [, setLocation] = useLocation();
   const [sectionsOpen, setSectionsOpen] = useState<Record<DocType, boolean>>({ md: true, json: true, yaml: true });
 
   const handleCreate = (fileType: DocType) => {
@@ -30,10 +28,7 @@ export function DocumentsPanel() {
     e.stopPropagation();
     if (window.confirm(`Delete "${title}"? You can undo this from the notification that follows.`)) {
       deleteMutation.mutate(id, {
-        onSuccess: () => {
-          if (activeUri === dbUri(id)) setLocation("/");
-          close([dbUri(id)]);
-        }
+        onSuccess: () => close([dbUri(id)]),
       });
     }
   };

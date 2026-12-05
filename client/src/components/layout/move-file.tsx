@@ -13,7 +13,7 @@ import { useToast } from "@/hooks/use-toast";
 import {
   FsConflictError, FsNotFoundError, baseName, dirName, fsApi, fsKeys, pathKey, samePath, useFsStatus,
 } from "@/lib/fs-api";
-import { flushAllPendingSaves } from "@/lib/pending-saves";
+import { flushPendingSave } from "@/lib/pending-saves";
 import { moveUnlocked } from "@/lib/unlocked-files";
 import { fileUrisAt } from "@/lib/recent";
 import { fileUri, folderColour, parseUri, useWorkspace, useWorkspaceActions } from "@/lib/workspace";
@@ -27,7 +27,7 @@ export function MoveFileProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const { toast } = useToast();
   const { data: status } = useFsStatus();
-  const { state, activeUri } = useWorkspace();
+  const { state } = useWorkspace();
   const { retarget } = useWorkspaceActions();
   const reveal = useRevealInExplorer();
   const [choosing, setChoosing] = useState<string | null>(null);
@@ -35,8 +35,8 @@ export function MoveFileProvider({ children }: { children: ReactNode }) {
   const caseInsensitive = status?.caseInsensitive ?? true;
 
   // The moves below run across awaits, so they read the workspace as it is by then.
-  const live = useRef({ state, activeUri });
-  live.current = { state, activeUri };
+  const live = useRef({ state });
+  live.current = { state };
 
   const refreshFolders = (...dirs: string[]) => {
     void queryClient.invalidateQueries({
@@ -54,13 +54,17 @@ export function MoveFileProvider({ children }: { children: ReactNode }) {
     if (moving.current) return false;
     moving.current = true;
     const name = baseName(from);
-    const { state: workspace, activeUri: active } = live.current;
+    const { state: workspace } = live.current;
     const tabs = fileUrisAt(workspace.openTabs, from, caseInsensitive);
     // Recently opened entries follow the file too, even when its tab is closed.
     const closedRecents = fileUrisAt(workspace.recent, from, caseInsensitive).filter(u => !tabs.includes(u));
     try {
-      // Only the open tab can have unsaved edits. They are written first so they move with the file.
-      if (active && tabs.includes(active) && !(await flushAllPendingSaves())) {
+      // The file's unsaved edits are written first so they move with it: from
+      // its editor in whichever pane shows it (focused or not), and from one
+      // that has just closed and is still saving. Only this file's editors are
+      // flushed, so a conflict in another document can't block the move.
+      const flushed = await Promise.all(tabs.map(uri => flushPendingSave(uri)));
+      if (!flushed.every(Boolean)) {
         toast({ description: `"${name}" has changes that couldn't be saved, so it wasn't moved.`, variant: "destructive" });
         return false;
       }

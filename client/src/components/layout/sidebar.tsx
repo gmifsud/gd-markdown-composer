@@ -1,5 +1,6 @@
 import { useDocuments, useCreateDocument, useDeleteDocument } from "@/hooks/use-documents";
 import { useLocation } from "wouter";
+import { dbUri, useWorkspaceActions } from "@/lib/workspace";
 import { format } from "date-fns";
 import { FileText, Plus, Trash2, Loader2, FileJson, Code2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -14,6 +15,7 @@ export function Sidebar({ activeId, onNavigate }: SidebarProps) {
   const createMutation = useCreateDocument();
   const deleteMutation = useDeleteDocument();
   const [_, setLocation] = useLocation();
+  const { close } = useWorkspaceActions();
 
   const handleCreate = (fileType: "md" | "json" | "yaml" = "md") => {
     createMutation.mutate({ fileType }, {
@@ -27,11 +29,7 @@ export function Sidebar({ activeId, onNavigate }: SidebarProps) {
   const handleDelete = (id: number, title: string) => {
     if (window.confirm(`Delete "${title}"? You can undo this from the notification that follows.`)) {
       deleteMutation.mutate(id, {
-        onSuccess: () => {
-          if (activeId === id) {
-            setLocation("/");
-          }
-        }
+        onSuccess: () => close([dbUri(id)]),
       });
     }
   };

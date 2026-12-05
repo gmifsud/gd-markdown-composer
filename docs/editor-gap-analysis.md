@@ -366,6 +366,18 @@ Spec: [superpowers/specs/2026-11-23-command-palette-design.md](superpowers/specs
 - **T3.7 (partial):** recent files appear in Quick Open. They are not yet shown on the empty state.
 - **Still open from T3.1:** rebinding shortcuts, driving the Electron menu from the registry (T6.6), and moving the older Ctrl+F / Ctrl+H / F3 / Ctrl+Shift+F / Ctrl+S listeners into the registry.
 
+### Progress: docking panes (2026-12-05, branch `feature/docking-panes`)
+
+Spec: [superpowers/specs/2026-12-04-docking-panes-design.md](superpowers/specs/2026-12-04-docking-panes-design.md).
+
+- **Docking panes done.** Up to four documents show at once, each pane with its own tab strip and active tab.
+  - Dragging a tab onto a pane's edge splits that pane; dropping it in the centre or on a tab strip moves it there.
+  - Splitters resize the panes, and double-clicking one resets it to 50/50.
+  - The layout, sizes and focused pane are saved with the workspace, and every pane reopens on its last document.
+  - The Outline, find, Save and the palette's document commands act on the focused pane. Ctrl/Cmd+S saves only that pane's document; Save All saves every pane.
+  - The new View commands are Split Right / Split Down, Move Tab to Next Pane, Focus Pane 1–4, Close Pane and Join All Panes. Ctrl/Cmd+1–4 focus a pane, and Ctrl/Cmd+\ splits right.
+- **T1.2 still open:** tabs can be dragged between panes, but not reordered within a strip.
+
 ## 6. Suggested order and milestones
 
 ```

@@ -42,7 +42,7 @@ export function AppToolbar() {
       run: () => createDocument(t.type),
     })),
     { id: "file.openFolder", title: "Open Folder…", category: "File", when: () => fsEnabled, run: openFolder },
-    { id: "file.saveAll", title: "Save All", category: "File", run: () => void flushAllPendingSaves() },
+    { id: "file.saveAll", title: "Save All", category: "File", run: () => void flushAllPendingSaves({ skipPaused: true }) },
     { id: "view.toggleSidebar", title: "Toggle Sidebar", category: "View", run: () => setSidebar({ visible: !sidebarVisible }) },
     { id: "help.about", title: "About GD Markdown Composer", category: "Help", run: () => setAboutOpen(true) },
     // createDocument and openFolder only use stable mutation/dialog functions.
@@ -117,8 +117,8 @@ export function AppToolbar() {
         </button>
       )}
 
-      <button className={toolbarButton} onClick={() => void flushAllPendingSaves()} title="Save all (Ctrl+S)" data-testid="toolbar-save">
-        <Save className="w-4 h-4" /> Save
+      <button className={toolbarButton} onClick={() => void flushAllPendingSaves({ skipPaused: true })} title="Save all open documents" data-testid="toolbar-save">
+        <Save className="w-4 h-4" /> Save All
       </button>
 
       <button

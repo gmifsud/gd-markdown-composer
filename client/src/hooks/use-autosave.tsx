@@ -2,9 +2,10 @@ import { useCallback, useEffect, useReducer, useRef } from "react";
 import { encodedSize, DocumentNotFoundError, KEEPALIVE_BODY_LIMIT } from "@/hooks/use-documents";
 import { FsConflictError, FsNotFoundError } from "@/lib/fs-api";
 import { registerPendingSave } from "@/lib/pending-saves";
+import { holdDocument } from "@/lib/editor-handoff";
 import { useToast } from "@/hooks/use-toast";
 import { ToastAction } from "@/components/ui/toast";
-import type { UnsavedEdits } from "@/lib/tab-state";
+import { editsToLeave, type UnsavedEdits } from "@/lib/tab-state";
 
 export interface Snapshot {
   content: string;
@@ -30,8 +31,15 @@ interface AutosaveOptions {
   enabled?: boolean;
   /** Start paused, as after a conflict (edits brought back to a document that changed meanwhile). */
   initialConflict?: boolean;
-  /** Where edits still unsaved when the editor goes away are left, so they can be brought back. */
+  /**
+   * Where edits still unsaved when the editor goes away are left, so they can
+   * be brought back: the tab's state. The editor also holds it while mounted
+   * (lib/editor-handoff.ts), so the next editor for the document waits for
+   * this one's edits to be left there and saved.
+   */
   keep?: { unsaved: UnsavedEdits | null };
+  /** The document's tab URI, so it can be flushed on its own (before moving its file). */
+  uri?: string;
 }
 
 /**
@@ -44,7 +52,7 @@ interface AutosaveOptions {
  * Mount one instance per document (key the component by the document).
  */
 export function useAutosave(current: Snapshot, initial: Snapshot, save: Saver, options: AutosaveOptions = {}) {
-  const { delay = 1000, enabled = true, initialConflict = false, keep } = options;
+  const { delay = 1000, enabled = true, initialConflict = false, keep, uri } = options;
   const { toast } = useToast();
   const [, rerender] = useReducer((n: number) => n + 1, 0);
 
@@ -141,26 +149,51 @@ export function useAutosave(current: Snapshot, initial: Snapshot, save: Saver, o
     return () => clearTimeout(timer);
   }, [current.content, current.title, delay, flush, isDirty]);
 
-  // Page-level flushes (Ctrl+S, unload, window close) and flush on unmount.
+  // The effect below lives as long as the editor; it reads these at the time.
+  const live = useRef({ enabled, isDirty, flush, flushOnUnload });
+  live.current = { enabled, isDirty, flush, flushOnUnload };
+
+  // While mounted: hold the document (see lib/editor-handoff.ts) and take part
+  // in page-level flushes (Save All, page hide/unload, window close, moving
+  // the file). On unmount (another tab shown, or the document shown elsewhere):
+  // leave unsaved edits with the tab, save them, and only then let the next
+  // editor for the document mount.
   useEffect(() => {
-    if (!enabled) return;
-    const unregister = registerPendingSave({ isDirty, flush: () => flush(), flushOnUnload });
+    const release = keep ? holdDocument(keep) : () => {};
+    const unregister = registerPendingSave({
+      uri,
+      isDirty: () => live.current.isDirty(),
+      isPaused: () => conflict.current,
+      flush: () => live.current.flush(),
+      flushOnUnload: () => live.current.flushOnUnload(),
+    });
     return () => {
-      unregister();
-      // The editor is going away (another tab shown): leave unsaved edits with
-      // the tab, until the save below succeeds. A conflict isn't saved here at
-      // all; its edits come back, still paused, when the tab is shown again.
-      const left: UnsavedEdits | null = isDirty()
-        ? { edits: { ...latest.current }, base: saved.current, conflict: conflict.current }
-        : null;
+      // Edits not yet confirmed saved stay with the tab until the save below
+      // succeeds; edits paused by a conflict stay and aren't saved (see editsToLeave).
+      const { unsaved: left, save } = editsToLeave({
+        latest: latest.current,
+        saved: saved.current,
+        conflict: conflict.current,
+        saving: inFlight.current !== null,
+        editable: live.current.enabled && !gone.current,
+      });
       if (keep) keep.unsaved = left;
-      if (!conflict.current) {
-        void flush().then(ok => {
-          if (ok && keep && keep.unsaved === left) keep.unsaved = null;
-        });
+      if (!save) {
+        // Nothing to wait for: the next editor for the document can mount straight away.
+        unregister();
+        release();
+        return;
       }
+      // Still registered until the save lands, so moving the file or closing
+      // the window waits for it too.
+      const settled = live.current.flush().then(ok => {
+        // A document deleted (or a file moved) meanwhile keeps its edits with the tab.
+        if (ok && !gone.current && keep && keep.unsaved === left) keep.unsaved = null;
+      }).finally(unregister);
+      release(settled);
     };
-  }, [enabled, isDirty, flush, flushOnUnload, keep]);
+    // Once per mount: `keep` and `uri` belong to the document the editor is keyed by.
+  }, [keep, uri]);
 
   const status: SaveStatus = inFlight.current
     ? "saving"
