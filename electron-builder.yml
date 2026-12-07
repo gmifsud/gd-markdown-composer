@@ -2,6 +2,11 @@ extends: file:electron/build-version.cjs
 appId: com.markdowneditor.app
 productName: GD Markdown Composer
 
+publish:
+  provider: github
+  owner: gmifsud
+  repo: gd-markdown-composer
+
 # Electron entry point: "main" in package.json (electron/main.cjs)
 
 directories:

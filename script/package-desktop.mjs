@@ -2,6 +2,7 @@
 // the page (About dialog, web build), the server bundle and the installer.
 //
 //   bun run package            current platform
+//   bun run package:publish    build, package, and publish to GitHub Releases
 //   bun run package --win      any electron-builder arguments pass through
 //
 // Locally the number is one past package.json's buildNumber and every build in
@@ -13,9 +14,33 @@ import { createRequire } from "node:module";
 import path from "node:path";
 
 const require = createRequire(import.meta.url);
-const { fullVersion, nextBuild } = require("./version-info.cjs");
+const {
+  applyEnvFiles,
+  fullVersion,
+  hasPublishToken,
+  isExplicitPublish,
+  nextBuild,
+} = require("./version-info.cjs");
 
 const root = path.resolve(import.meta.dirname, "..");
+const env = { ...process.env };
+applyEnvFiles(
+  [
+    path.join(root, "electron-builder.env"),
+    path.join(root, ".env.local"),
+    path.join(root, ".env"),
+  ],
+  env,
+);
+
+const extraArgs = process.argv.slice(2);
+if (isExplicitPublish(extraArgs) && !hasPublishToken(env)) {
+  console.error(
+    "[package] Missing GH_TOKEN for publishing. Add GH_TOKEN=... to electron-builder.env (or .env.local), or set GH_TOKEN in CI.",
+  );
+  process.exit(1);
+}
+
 const pkgPath = path.join(root, "package.json");
 const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
 
@@ -23,9 +48,9 @@ const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
 // buildNumber lost from package.json can't make a number repeat or go back.
 const distDir = path.join(root, "electron-dist");
 const packaged = existsSync(distDir) ? readdirSync(distDir) : [];
-const { buildNumber, persist } = nextBuild(pkg, process.env, packaged);
+const { buildNumber, persist } = nextBuild(pkg, env, packaged);
 const version = fullVersion(pkg.version, buildNumber);
-const env = { ...process.env, BUILD_NUMBER: buildNumber };
+env.BUILD_NUMBER = buildNumber;
 console.log(`[package] Version ${version}${persist ? "" : " (CI build number)"}`);
 
 function run(cmd) {
@@ -38,7 +63,7 @@ function run(cmd) {
 }
 
 run(["bun", "run", "build"]);
-run(["bunx", "electron-builder", "--config", "electron-builder.yml", ...process.argv.slice(2)]);
+run(["bunx", "electron-builder", "--config", "electron-builder.yml", ...extraArgs]);
 
 if (persist) {
   // Re-read so edits made while packaging aren't lost.

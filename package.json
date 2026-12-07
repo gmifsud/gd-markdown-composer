@@ -1,7 +1,7 @@
 {
   "name": "rest-express",
   "version": "1.0.1",
-  "buildNumber": 2,
+  "buildNumber": 10,
   "type": "module",
   "main": "electron/main.cjs",
   "license": "MIT",
@@ -16,6 +16,7 @@
     "db:push": "drizzle-kit push",
     "electron-dev": "bun electron/dev.mjs",
     "package": "bun script/package-desktop.mjs",
+    "package:publish": "bun script/package-desktop.mjs --publish always",
     "version:bump": "bun script/bump-version.mjs",
     "fetch:vendor": "bun script/fetch-vendor.mjs"
   },

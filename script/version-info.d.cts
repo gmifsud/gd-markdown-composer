@@ -11,5 +11,9 @@ declare const versionInfo: {
   highestPackagedBuild(names: string[]): number;
   fullVersion(version: string, buildNumber: string): string;
   bumpVersion(version: string, part: "major" | "minor" | "patch"): string;
+  parseEnvFile(content: string): Record<string, string>;
+  applyEnvFiles(filePaths: string[], env: Env): void;
+  hasPublishToken(env: Env): boolean;
+  isExplicitPublish(args: string[]): boolean;
 };
 export = versionInfo;
